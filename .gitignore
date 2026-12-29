@@ -1,0 +1,19 @@
+# Binaries & build artifacts
+/dist/
+/build/bin/
+/altdrive
+/altdrive.exe
+/altdrive-headless
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+internal/ui/dist/
+
+# Local runtime state / cache
+.altdrive/
+.playground/
+*.log
+*.tmp
+.DS_Store

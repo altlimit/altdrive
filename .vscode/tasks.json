@@ -1,0 +1,207 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "AltDrive: 1. Share Playground Folder (P2P)",
+      "type": "shell",
+      "command": "./scripts/playground-init.sh .playground && go run -tags headless ./cmd/altdrive share --name Playground --listen 127.0.0.1:41234 --data-dir .playground/host-state --ticket-file .playground/ticket.txt .playground/shared",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Creates .playground/shared with sample files and shares it over P2P QUIC, writing the live ticket to .playground/ticket.txt."
+    },
+    {
+      "label": "AltDrive: 2. Mount Playground Folder (Native FUSE)",
+      "type": "shell",
+      "command": "mkdir -p .playground/mounted && go run -tags headless ./cmd/altdrive mount --backend auto --data-dir .playground/peer-state --ticket-file .playground/ticket.txt .playground/mounted",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Pairs using .playground/ticket.txt and mounts the shared folder onto .playground/mounted (open it in Explorer/Files to test reading & writing!)."
+    },
+    {
+      "label": "AltDrive: 2b. Mount Playground Folder (WebDAV Loopback)",
+      "type": "shell",
+      "command": "go run -tags headless ./cmd/altdrive mount --backend webdav --data-dir .playground/peer-state --ticket-file .playground/ticket.txt .playground/mounted",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Zero-driver loopback mount via WebDAV — works on Windows, macOS, and Linux without FUSE."
+    },
+    {
+      "label": "AltDrive: Relay Test — 1. Start altengine dev Emulator (:9191)",
+      "type": "shell",
+      "command": "cd ../altenginedev/cli && go run ./cmd/altengine dev --port 9191",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Runs the local AltEngine emulator (with ChannelStream binary WebSocket relay and Blob storage) on http://127.0.0.1:9191."
+    },
+    {
+      "label": "AltDrive: Relay Test — 2. Share Playground via altengine dev Relay",
+      "type": "shell",
+      "command": "./scripts/playground-init.sh .playground && go run -tags headless ./cmd/altdrive share --name PlaygroundRelay --listen 127.0.0.1:41235 --data-dir .playground/host-state --relay-url http://127.0.0.1:9191 --relay-key dev --relay-channel drive-relay --ticket-file .playground/ticket-relay.txt .playground/shared",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Shares .playground/shared and registers an E2EE ChannelStream relay tunnel on local altengine dev (:9191)."
+    },
+    {
+      "label": "AltDrive: Relay Test — 3. Mount Playground (Force E2EE Relay)",
+      "type": "shell",
+      "command": "mkdir -p .playground/mounted-relay && go run -tags headless ./cmd/altdrive mount --force-relay --backend auto --data-dir .playground/peer-state --ticket-file .playground/ticket-relay.txt .playground/mounted-relay",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Bypasses direct QUIC (--force-relay) and mounts .playground/mounted-relay strictly through the E2EE AltEngine ChannelStream relay."
+    },
+    {
+      "label": "AltDrive: Share Custom Folder...",
+      "type": "shell",
+      "command": "go run -tags headless ./cmd/altdrive share --name \"${input:shareName}\" ${input:readOnlyFlag} \"${input:shareFolder}\"",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Prompt for any local folder path and share it over P2P QUIC."
+    },
+    {
+      "label": "AltDrive: Mount From Pairing Ticket...",
+      "type": "shell",
+      "command": "go run -tags headless ./cmd/altdrive mount --backend \"${input:mountBackend}\" \"${input:pairingTicket}\" \"${input:mountTarget}\"",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "detail": "Prompt for an altdrive://pair/... ticket and a local folder (or Windows drive letter like Z:) to mount it on."
+    },
+    {
+      "label": "AltDrive: Discover Nearby LAN Shares",
+      "type": "shell",
+      "command": "go run -tags headless ./cmd/altdrive discover --timeout 3s",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "detail": "Scans the local network for active AltDrive share beacons."
+    },
+    {
+      "label": "AltDrive: Launch Desktop UI (Wails v3)",
+      "type": "shell",
+      "command": "make build-desktop && ./dist/altdrive",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "detail": "Builds the Vue 3 UI + Wails v3 desktop binary (requires GTK4 + WebKitGTK 6.0 on Linux, or macOS/Windows) and opens the tray app."
+    },
+    {
+      "label": "AltDrive: Test (go test -race)",
+      "type": "shell",
+      "command": "make test",
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": [
+        "$go"
+      ],
+      "detail": "Runs all Go unit, P2P QUIC, E2EE relay, VFS, FUSE, and cloud tests with -race."
+    },
+    {
+      "label": "AltDrive: Build Vue 3 Frontend",
+      "type": "shell",
+      "command": "make frontend",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [],
+      "detail": "Typechecks (vue-tsc) and bundles the Vue 3 Wails v3 frontend into internal/ui/dist."
+    },
+    {
+      "label": "AltDrive: Cross-Build Headless Binaries (Linux/macOS/Windows)",
+      "type": "shell",
+      "command": "make cross-build",
+      "problemMatcher": [
+        "$go"
+      ],
+      "detail": "Compiles static zero-CGo binaries for linux/amd64, darwin/arm64, and windows/amd64."
+    }
+  ],
+  "inputs": [
+    {
+      "id": "shareFolder",
+      "type": "promptString",
+      "description": "Local folder path to share",
+      "default": ".playground/shared"
+    },
+    {
+      "id": "shareName",
+      "type": "promptString",
+      "description": "Display name for the share",
+      "default": "MyShare"
+    },
+    {
+      "id": "readOnlyFlag",
+      "type": "pickString",
+      "description": "Share permissions",
+      "options": [
+        { "label": "Read-Write", "value": "" },
+        { "label": "Read-Only (--ro)", "value": "--ro" }
+      ],
+      "default": ""
+    },
+    {
+      "id": "pairingTicket",
+      "type": "promptString",
+      "description": "Paste the altdrive://pair/... ticket from the host peer"
+    },
+    {
+      "id": "mountTarget",
+      "type": "promptString",
+      "description": "Local folder path (or drive letter like Z: on Windows) to mount onto",
+      "default": ".playground/mounted"
+    },
+    {
+      "id": "mountBackend",
+      "type": "pickString",
+      "description": "Mount backend",
+      "options": ["auto", "webdav"],
+      "default": "auto"
+    }
+  ]
+}

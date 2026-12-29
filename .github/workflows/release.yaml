@@ -1,0 +1,134 @@
+# Release AltDrive as raw per-platform single binaries, matching altlimit/altengine
+# and altlimit/sitegen — installable with `alt install altlimit/altdrive`.
+#
+# A release is cut automatically on pushes to `main` (versioned `0.1.<github.run_number>`),
+# on explicit `v*` tags, or via workflow_dispatch with a chosen semantic version.
+#
+# Every binary and checksums.txt gets a signed build-provenance attestation.
+# Verify a download with:
+#   gh attestation verify altdrive_linux_amd64 --repo altlimit/altdrive
+#
+# Actions are pinned by commit SHA; the comment names the release each SHA is.
+name: Release
+
+on:
+  push:
+    branches:
+      - "main"
+    paths-ignore:
+      - "README.md"
+      - "AGENTS.md"
+      - ".vscode/**"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the v (e.g. 0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-altdrive
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and tag
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.1.${GITHUB_RUN_NUMBER}"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::'$VERSION' is not a semantic version (expected e.g. 0.1.0)"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify frontend build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go tests
+        run: |
+          go vet -tags headless ./...
+          go test -tags headless -race -count=1 ./...
+
+      - name: Build all platforms
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          LDFLAGS="-s -w -X main.version=v${VERSION}"
+          mkdir -p dist
+
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -tags headless -trimpath -ldflags "$LDFLAGS" -o dist/altdrive_linux_amd64 ./cmd/altdrive
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -tags headless -trimpath -ldflags "$LDFLAGS" -o dist/altdrive_linux_arm64 ./cmd/altdrive
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -tags headless -trimpath -ldflags "$LDFLAGS" -o dist/altdrive_darwin_amd64 ./cmd/altdrive
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -tags headless -trimpath -ldflags "$LDFLAGS" -o dist/altdrive_darwin_arm64 ./cmd/altdrive
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags headless -trimpath -ldflags "$LDFLAGS" -o dist/altdrive_windows_amd64.exe ./cmd/altdrive
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -tags headless -trimpath -ldflags "$LDFLAGS" -o dist/altdrive_windows_arm64.exe ./cmd/altdrive
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum * > checksums.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/altdrive_*
+            dist/checksums.txt
+
+      - name: Create release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: v${{ steps.version.outputs.VERSION }}
+          name: v${{ steps.version.outputs.VERSION }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/altdrive_linux_amd64
+            dist/altdrive_linux_arm64
+            dist/altdrive_darwin_amd64
+            dist/altdrive_darwin_arm64
+            dist/altdrive_windows_amd64.exe
+            dist/altdrive_windows_arm64.exe
+            dist/checksums.txt
