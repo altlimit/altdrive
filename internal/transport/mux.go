@@ -54,7 +54,11 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 	}
 	directTimeout := opts.DirectTimeout
 	if directTimeout <= 0 {
-		directTimeout = 2500 * time.Millisecond
+		if opts.Relay != nil && opts.Relay.WSEndpoint != "" {
+			directTimeout = 2500 * time.Millisecond
+		} else {
+			directTimeout = 6000 * time.Millisecond
+		}
 	}
 
 	// Step 1: Race all direct QUIC endpoints concurrently (unless ForceRelay is requested).
@@ -66,7 +70,7 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 			return conn, nil
 		}
 		if opts.Relay == nil {
-			return nil, fmt.Errorf("transport: direct P2P failed (no relay configured): %w", err)
+			return nil, fmt.Errorf("transport: direct P2P failed to %v (no relay configured; check host firewall/NAT or pass --relay-url/--relay-channel): %w", opts.Endpoints, err)
 		}
 	}
 

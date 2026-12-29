@@ -226,12 +226,9 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 	}
 
 	endpoints := ln.LocalEndpoints()
-	// Best-effort STUN public IP discovery (fast timeout, never blocks LAN sharing).
-	stunCtx, stunCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	if pubEp, err := transport.DiscoverPublicEndpoint(stunCtx, transport.DefaultSTUNServer); err == nil && pubEp != "" {
+	if pubEp := ln.PublicEndpoint(); pubEp != "" {
 		endpoints = append(endpoints, pubEp)
 	}
-	stunCancel()
 
 	shareCtx, cancel := context.WithCancel(context.Background())
 
@@ -385,7 +382,6 @@ func (d *Daemon) PairAndMountWithOptions(ctx context.Context, opts MountOptions)
 		HostPubKey:    hostPub,
 		Endpoints:     ticket.Endpoints,
 		Relay:         ticket.Relay,
-		DirectTimeout: 2500 * time.Millisecond,
 		ForceRelay:    opts.ForceRelay,
 	})
 	if err != nil {

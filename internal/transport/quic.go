@@ -51,22 +51,41 @@ func (q *quicMuxConn) Close() error                    { return q.conn.CloseWith
 
 // QUICListener accepts mutually-authenticated QUIC P2P connections on a UDP socket.
 type QUICListener struct {
-	tr      *quic.Transport
-	ln      *quic.Listener
-	udpConn *net.UDPConn
-	port    int
+	tr       *quic.Transport
+	ln       *quic.Listener
+	udpConn  *net.UDPConn
+	port     int
+	bindIP   net.IP
+	publicEp string // Reflexive WAN IP:port discovered via STUN on this EXACT udpConn
 }
 
-// ListenQUIC binds a UDP socket (e.g. ":0" for ephemeral) and starts a QUIC listener.
+// ListenQUIC binds an IPv4 UDP socket (e.g. ":0" or "0.0.0.0:41234"), performs
+// best-effort STUN discovery on that exact socket so the mapped public port
+// matches the QUIC listener, and starts accepting QUIC connections.
 func ListenQUIC(listenAddr string, id *identity.Identity, allow identity.PeerAuthorizer) (*QUICListener, error) {
-	udpAddr, err := net.ResolveUDPAddr("udp", listenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("transport: resolve udp addr: %w", err)
+	if listenAddr == "" {
+		listenAddr = "0.0.0.0:0"
 	}
-	udpConn, err := net.ListenUDP("udp", udpAddr)
+	udpAddr, err := net.ResolveUDPAddr("udp4", listenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("transport: listen udp: %w", err)
+		return nil, fmt.Errorf("transport: resolve udp4 addr: %w", err)
 	}
+	udpConn, err := net.ListenUDP("udp4", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("transport: listen udp4: %w", err)
+	}
+
+	// Discover reflexive WAN endpoint on the SAME UDP socket before quic.Transport
+	// takes ownership of reads, so the NAT mapping points to our actual QUIC port.
+	var publicEp string
+	if udpAddr.IP == nil || udpAddr.IP.IsUnspecified() {
+		stunCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		if ep, err := discoverSTUNOnConn(stunCtx, udpConn, DefaultSTUNServer); err == nil {
+			publicEp = ep
+		}
+		cancel()
+	}
+
 	tlsCfg, err := id.ServerTLSConfig(allow)
 	if err != nil {
 		_ = udpConn.Close()
@@ -81,10 +100,12 @@ func ListenQUIC(listenAddr string, id *identity.Identity, allow identity.PeerAut
 	}
 	actualAddr := udpConn.LocalAddr().(*net.UDPAddr)
 	return &QUICListener{
-		tr:      tr,
-		ln:      ln,
-		udpConn: udpConn,
-		port:    actualAddr.Port,
+		tr:       tr,
+		ln:       ln,
+		udpConn:  udpConn,
+		port:     actualAddr.Port,
+		bindIP:   actualAddr.IP,
+		publicEp: publicEp,
 	}, nil
 }
 
@@ -93,6 +114,9 @@ func (l *QUICListener) Addr() net.Addr { return l.udpConn.LocalAddr() }
 
 // Port returns the local UDP port.
 func (l *QUICListener) Port() int { return l.port }
+
+// PublicEndpoint returns the STUN-discovered WAN IP:port mapped to this socket (if any).
+func (l *QUICListener) PublicEndpoint() string { return l.publicEp }
 
 // Accept waits for the next authenticated peer QUIC connection.
 func (l *QUICListener) Accept(ctx context.Context) (MuxConn, error) {
@@ -112,9 +136,14 @@ func (l *QUICListener) Accept(ctx context.Context) (MuxConn, error) {
 	return &quicMuxConn{conn: conn, remote: pub, kind: kind}, nil
 }
 
-// LocalEndpoints returns reachable local LAN IPv4/loopback host:port candidates.
+// LocalEndpoints returns reachable local IPv4/loopback host:port candidates for this listener.
 func (l *QUICListener) LocalEndpoints() []string {
+	// If bound to a specific non-unspecified IP (e.g. 127.0.0.1), advertise only that IP.
+	if l.bindIP != nil && !l.bindIP.IsUnspecified() {
+		return []string{net.JoinHostPort(l.bindIP.String(), fmt.Sprintf("%d", l.port))}
+	}
 	var eps []string
+	eps = append(eps, fmt.Sprintf("127.0.0.1:%d", l.port))
 	ifaces, err := net.Interfaces()
 	if err == nil {
 		for _, iface := range ifaces {
@@ -142,49 +171,64 @@ func (l *QUICListener) LocalEndpoints() []string {
 			}
 		}
 	}
-	eps = append(eps, fmt.Sprintf("127.0.0.1:%d", l.port))
 	return eps
 }
 
-// DiscoverPublicEndpoint queries STUN using an ephemeral probe (or server address)
-// to discover the reflexive WAN address. Best-effort; returns "" if UDP egress is blocked.
-func DiscoverPublicEndpoint(ctx context.Context, stunAddr string) (string, error) {
+// discoverSTUNOnConn performs a single RFC 5389 STUN Binding Request directly on
+// an existing unconnected UDPConn so the NAT maps the exact listening port.
+func discoverSTUNOnConn(ctx context.Context, conn *net.UDPConn, stunAddr string) (string, error) {
 	if stunAddr == "" {
 		stunAddr = DefaultSTUNServer
 	}
-	d := net.Dialer{Timeout: 2 * time.Second}
-	conn, err := d.DialContext(ctx, "udp4", stunAddr)
+	raddr, err := net.ResolveUDPAddr("udp4", stunAddr)
+	if err != nil {
+		return "", err
+	}
+	req, err := stun.Build(stun.TransactionID, stun.BindingRequest)
+	if err != nil {
+		return "", err
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		dl = time.Now().Add(1500 * time.Millisecond)
+	}
+	_ = conn.SetDeadline(dl)
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+
+	if _, err := conn.WriteToUDP(req.Raw, raddr); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return "", err
+		}
+		var resp stun.Message
+		resp.Raw = buf[:n]
+		if err := resp.Decode(); err != nil {
+			continue
+		}
+		if resp.TransactionID != req.TransactionID {
+			continue
+		}
+		var xorAddr stun.XORMappedAddress
+		if err := xorAddr.GetFrom(&resp); err != nil {
+			return "", err
+		}
+		return net.JoinHostPort(xorAddr.IP.String(), fmt.Sprintf("%d", xorAddr.Port)), nil
+	}
+}
+
+// DiscoverPublicEndpoint queries STUN using an ephemeral probe (kept for callers
+// outside ListenQUIC). Prefer QUICListener.PublicEndpoint() for actual QUIC ports.
+func DiscoverPublicEndpoint(ctx context.Context, stunAddr string) (string, error) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return "", err
 	}
 	defer conn.Close()
-
-	c, err := stun.NewClient(conn)
-	if err != nil {
-		return "", err
-	}
-	defer c.Close()
-
-	var xorAddr stun.XORMappedAddress
-	var stunErr error
-	msg, err := stun.Build(stun.TransactionID, stun.BindingRequest)
-	if err != nil {
-		return "", err
-	}
-	err = c.Do(msg, func(res stun.Event) {
-		if res.Error != nil {
-			stunErr = res.Error
-			return
-		}
-		stunErr = xorAddr.GetFrom(res.Message)
-	})
-	if err != nil {
-		return "", err
-	}
-	if stunErr != nil {
-		return "", stunErr
-	}
-	return net.JoinHostPort(xorAddr.IP.String(), fmt.Sprintf("%d", xorAddr.Port)), nil
+	return discoverSTUNOnConn(ctx, conn, stunAddr)
 }
 
 // Close shuts down the QUIC listener and underlying UDP socket.

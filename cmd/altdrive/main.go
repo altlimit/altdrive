@@ -133,6 +133,7 @@ func runShare(args []string) error {
 	fmt.Printf("Sharing %q (%s)\n", summary.Name, summary.RootDir)
 	fmt.Printf("  Device ID:   %s\n", d.Status().DeviceID)
 	fmt.Printf("  Listen UDP:  %s\n", summary.ListenAddr)
+	fmt.Printf("  Endpoints:   %v\n", summary.Endpoints)
 	fmt.Printf("  Relay Ready: %v\n", summary.RelayReady)
 	if *ticketFile != "" {
 		fmt.Printf("  Ticket File: %s\n", *ticketFile)
