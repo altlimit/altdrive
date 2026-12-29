@@ -1,7 +1,8 @@
 // Command altdrive is the single-binary P2P virtual drive & folder sharing app.
 //
 // Desktop mode (default, no subcommand): launches the Wails v3 tray & UI.
-// Server / CLI mode: `altdrive share`, `altdrive mount`, `altdrive discover`, `altdrive status`, `altdrive cloud`.
+// Server / CLI mode: `altdrive share`, `altdrive mount`, `altdrive daemon`,
+// `altdrive service`, `altdrive config`, `altdrive discover`, `altdrive status`, `altdrive cloud`.
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"github.com/altlimit/altdrive/internal/cloud"
 	"github.com/altlimit/altdrive/internal/daemon"
 	"github.com/altlimit/altdrive/internal/pairing"
+	"github.com/altlimit/altdrive/internal/service"
 	"github.com/altlimit/altdrive/internal/ui"
 )
 
@@ -47,6 +49,12 @@ func run(args []string) error {
 		return runShare(args[1:])
 	case "mount":
 		return runMount(args[1:])
+	case "daemon":
+		return runDaemon(args[1:])
+	case "service":
+		return runService(args[1:])
+	case "config":
+		return runConfig(args[1:])
 	case "discover":
 		return runDiscover(args[1:])
 	case "status":
@@ -69,20 +77,23 @@ func runShare(args []string) error {
 	fs := flag.NewFlagSet("share", flag.ExitOnError)
 	name := fs.String("name", "", "Display name for the shared folder")
 	readOnly := fs.Bool("ro", false, "Share read-only")
-	listen := fs.String("listen", ":0", "UDP listen address (default :0)")
-	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
-	ticketFile := fs.String("ticket-file", "", "Optional path to write the live pairing ticket URI (handy for local testing)")
-	relayURL := fs.String("relay-url", "", "Override AltEngine API base URL for ChannelStream relay (e.g. http://127.0.0.1:9191)")
-	relayKey := fs.String("relay-key", "", "Override AltEngine API key for relay")
-	relayChannel := fs.String("relay-channel", "", "Override AltEngine Channel instance name for relay")
+	listen := fs.String("listen", "0.0.0.0:0", "UDP listen address (use a fixed port like 0.0.0.0:41234 with --save)")
+	dataDir := fs.String("data-dir", "", "AltDrive config/key directory (or ALTDRIVE_DATA_DIR)")
+	cfgPath := fs.String("config", "", "Explicit config.json path (or ALTDRIVE_CONFIG)")
+	ticketFile := fs.String("ticket-file", "", "Optional path to write the live pairing ticket URI")
+	relayURL := fs.String("relay-url", "", "Override AltEngine API base URL (or ALTDRIVE_RELAY_URL)")
+	relayKey := fs.String("relay-key", "", "Override AltEngine API key (or ALTDRIVE_RELAY_KEY)")
+	relayChannel := fs.String("relay-channel", "", "Override AltEngine Channel instance (or ALTDRIVE_RELAY_CHANNEL)")
+	save := fs.Bool("save", false, "Persist this share in config.json so `altdrive daemon` / boot service auto-shares it")
+	noExpire := fs.Bool("no-expire", false, "Issue a non-expiring pairing ticket (recommended for auto-mount on boot)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: altdrive share [--name NAME] [--ro] [--listen :41234] [--ticket-file FILE] <folder>")
+		return fmt.Errorf("usage: altdrive share [--name NAME] [--ro] [--listen 0.0.0.0:41234] [--save] [--no-expire] <folder>")
 	}
 
-	d, err := daemon.New(*dataDir)
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
 	if err != nil {
 		return err
 	}
@@ -97,25 +108,26 @@ func runShare(args []string) error {
 		ReadOnly:     *readOnly,
 		ListenAddr:   *listen,
 		AdvertiseLAN: true,
+		NoExpire:     *noExpire || *save,
 	}
-	if *relayURL != "" || *relayChannel != "" {
-		urlVal := *relayURL
-		if urlVal == "" {
-			urlVal = "http://127.0.0.1:9191"
+	if *relayURL != "" || *relayKey != "" || *relayChannel != "" {
+		eff := d.EffectiveCloudConfig()
+		if *relayURL != "" {
+			eff.BaseURL = *relayURL
+		} else if eff.BaseURL == "" {
+			eff.BaseURL = "https://api.altengine.net"
 		}
-		keyVal := *relayKey
-		if keyVal == "" {
-			keyVal = "dev"
+		if *relayKey != "" {
+			eff.APIKey = *relayKey
+		} else if eff.APIKey == "" {
+			eff.APIKey = "dev"
 		}
-		chVal := *relayChannel
-		if chVal == "" {
-			chVal = "drive-relay"
+		if *relayChannel != "" {
+			eff.ChannelInstance = *relayChannel
+		} else if eff.ChannelInstance == "" {
+			eff.ChannelInstance = "drive-relay"
 		}
-		opts.RelayOverride = &cloud.Config{
-			BaseURL:         urlVal,
-			APIKey:          keyVal,
-			ChannelInstance: chVal,
-		}
+		opts.RelayOverride = &eff
 	}
 
 	summary, err := d.ShareFolderWithOptions(ctx, opts)
@@ -123,10 +135,28 @@ func runShare(args []string) error {
 		return err
 	}
 
+	if *save {
+		if err := d.SaveShareConfig(daemon.SavedShare{
+			ID:         summary.ID,
+			Name:       summary.Name,
+			RootDir:    summary.RootDir,
+			ReadOnly:   summary.ReadOnly,
+			ListenAddr: summary.ListenAddr,
+			TicketFile: *ticketFile,
+			NoExpire:   opts.NoExpire,
+			AutoStart:  true,
+		}); err != nil {
+			return fmt.Errorf("save share config: %w", err)
+		}
+		fmt.Printf("Saved share to %s (will auto-start in `altdrive daemon` / boot service)\n", d.ConfigPath())
+	}
+
 	if *ticketFile != "" {
 		if err := os.MkdirAll(filepath.Dir(*ticketFile), 0o755); err == nil {
 			_ = os.WriteFile(*ticketFile, []byte(summary.Ticket+"\n"), 0o600)
-			defer os.Remove(*ticketFile)
+			if !*save {
+				defer os.Remove(*ticketFile)
+			}
 		}
 	}
 
@@ -148,9 +178,11 @@ func runShare(args []string) error {
 func runMount(args []string) error {
 	fs := flag.NewFlagSet("mount", flag.ExitOnError)
 	backend := fs.String("backend", "auto", "Mount backend: auto, fuse, webdav")
-	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
-	ticketFile := fs.String("ticket-file", "", "Read the pairing ticket URI from this file instead of passing it as an arg")
-	forceRelay := fs.Bool("force-relay", false, "Bypass direct QUIC P2P and force E2EE AltEngine ChannelStream relay")
+	dataDir := fs.String("data-dir", "", "AltDrive config/key directory (or ALTDRIVE_DATA_DIR)")
+	cfgPath := fs.String("config", "", "Explicit config.json path (or ALTDRIVE_CONFIG)")
+	ticketFile := fs.String("ticket-file", "", "Read the pairing ticket URI from this file")
+	forceRelay := fs.Bool("force-relay", false, "Force E2EE AltEngine ChannelStream relay (or ALTDRIVE_FORCE_RELAY=1)")
+	save := fs.Bool("save", false, "Persist this mount in config.json so `altdrive daemon` / boot service auto-mounts it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -167,13 +199,13 @@ func runMount(args []string) error {
 		}
 	} else {
 		if fs.NArg() < 2 {
-			return fmt.Errorf("usage: altdrive mount [--backend auto|fuse|webdav] [--force-relay] <altdrive://pair/...> <target-folder-or-drive>")
+			return fmt.Errorf("usage: altdrive mount [--backend auto|fuse|webdav] [--force-relay] [--save] <altdrive://pair/...> <target-folder-or-drive>")
 		}
 		ticketURI = fs.Arg(0)
 		target = fs.Arg(1)
 	}
 
-	d, err := daemon.New(*dataDir)
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
 	if err != nil {
 		return err
 	}
@@ -192,6 +224,29 @@ func runMount(args []string) error {
 		return err
 	}
 
+	if *save {
+		saved := daemon.SavedMount{
+			Name:       summary.ShareName,
+			Target:     target,
+			Backend:    *backend,
+			ForceRelay: *forceRelay || cloud.ForceRelayFromEnv(),
+			AutoMount:  true,
+		}
+		if *ticketFile != "" {
+			if abs, err := filepath.Abs(*ticketFile); err == nil {
+				saved.TicketFile = abs
+			} else {
+				saved.TicketFile = *ticketFile
+			}
+		} else {
+			saved.Ticket = ticketURI
+		}
+		if err := d.SaveMountConfig(saved); err != nil {
+			return fmt.Errorf("save mount config: %w", err)
+		}
+		fmt.Printf("Saved mount to %s (will auto-mount in `altdrive daemon` / boot service)\n", d.ConfigPath())
+	}
+
 	fmt.Printf("Mounted %q at %s\n", summary.ShareName, summary.Target)
 	fmt.Printf("  Transport: %s\n", summary.TransportKind)
 	fmt.Printf("  Backend:   %s\n", summary.Backend)
@@ -202,6 +257,109 @@ func runMount(args []string) error {
 	<-ctx.Done()
 	fmt.Println("\nUnmounting...")
 	return nil
+}
+
+func runDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "AltDrive config/key directory (or ALTDRIVE_DATA_DIR)")
+	cfgPath := fs.String("config", "", "Explicit config.json path (or ALTDRIVE_CONFIG)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer d.Shutdown()
+
+	st := d.Status()
+	fmt.Printf("AltDrive daemon %s starting (device=%s config=%s cloud_relay=%v shares=%d mounts=%d)\n",
+		version, st.DeviceID, st.ConfigPath, st.CloudEnabled, st.SavedShares, st.SavedMounts)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	return d.RunBootServices(ctx, func(format string, args ...any) {
+		fmt.Printf(time.Now().Format("15:04:05")+" "+format+"\n", args...)
+	})
+}
+
+func runService(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: altdrive service <install|uninstall|status> [--system] [--config FILE] [--data-dir DIR]")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("service", flag.ExitOnError)
+	systemWide := fs.Bool("system", false, "Linux: install system-wide /etc/systemd/system unit (requires sudo)")
+	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
+	cfgPath := fs.String("config", "", "Explicit config.json path")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	cfg := service.Config{
+		DataDir:    *dataDir,
+		ConfigPath: *cfgPath,
+		SystemWide: *systemWide,
+	}
+
+	switch action {
+	case "install":
+		st, err := service.Install(cfg)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(st)
+	case "uninstall":
+		if err := service.Uninstall(cfg); err != nil {
+			return err
+		}
+		fmt.Println("AltDrive boot service uninstalled.")
+		return nil
+	case "status":
+		st, err := service.QueryStatus(cfg)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(st)
+	default:
+		return fmt.Errorf("unknown service action %q (expected install, uninstall, or status)", action)
+	}
+}
+
+func runConfig(args []string) error {
+	sub := "show"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	fs := flag.NewFlagSet("config", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
+	cfgPath := fs.String("config", "", "Explicit config.json path")
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case "path":
+		fmt.Println(d.ConfigPath())
+		return nil
+	case "show":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(d.EffectiveConfig())
+	default:
+		return fmt.Errorf("unknown config subcommand %q (expected show or path)", sub)
+	}
 }
 
 func runDiscover(args []string) error {
@@ -235,10 +393,11 @@ func runDiscover(args []string) error {
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
+	cfgPath := fs.String("config", "", "Explicit config.json path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	d, err := daemon.New(*dataDir)
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
 	if err != nil {
 		return err
 	}
@@ -254,10 +413,11 @@ func runCloud(args []string) error {
 	channelInst := fs.String("channel", "", "AltEngine Channel instance name (for relay fallback)")
 	blobInst := fs.String("blob", "", "AltEngine Blob instance name (for E2EE backups)")
 	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
+	cfgPath := fs.String("config", "", "Explicit config.json path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	d, err := daemon.New(*dataDir)
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
 	if err != nil {
 		return err
 	}
@@ -269,7 +429,7 @@ func runCloud(args []string) error {
 	}); err != nil {
 		return err
 	}
-	fmt.Println("Saved AltEngine Cloud configuration.")
+	fmt.Printf("Saved AltEngine Cloud configuration to %s.\n", d.ConfigPath())
 	return nil
 }
 
@@ -277,11 +437,24 @@ func printUsage() {
 	fmt.Print(`AltDrive — Open-source P2P virtual drive & folder sharing (by AltEngine)
 
 Usage:
-  altdrive                                   Launch Wails v3 desktop UI & system tray
-  altdrive share [flags] <folder>            Share a local folder over P2P QUIC (+ optional relay)
-  altdrive mount [flags] <ticket> <target>   Pair and mount a shared folder locally
-  altdrive discover [--timeout 3s]           Scan LAN for nearby AltDrive shares
-  altdrive cloud [flags]                     Configure optional AltEngine Channels relay & Blob backup
-  altdrive status                            Print local Ed25519 device identity & config
+  altdrive                                        Launch Wails v3 desktop UI & system tray
+  altdrive share [flags] <folder>                 Share a folder (--save persists for auto-share on boot)
+  altdrive mount [flags] <ticket> <target>        Mount a folder (--save persists for auto-mount on boot)
+  altdrive daemon [--config FILE]                 Run background daemon (auto-shares & auto-mounts with retry)
+  altdrive service <install|uninstall|status>     Install/remove OS boot service (systemd / launchd / Windows Task)
+  altdrive config <show|path>                     Inspect persistent config.json and active env overrides
+  altdrive discover [--timeout 3s]                Scan LAN for nearby AltDrive shares
+  altdrive cloud [flags]                          Save AltEngine Channels relay & Blob backup settings
+  altdrive status                                 Print local Ed25519 device identity & status
+  altdrive version                                Print binary version
+
+Environment Variables (auto-relay & config):
+  ALTDRIVE_RELAY_URL / ALTENGINE_URL              AltEngine API base URL (default https://api.altengine.net)
+  ALTDRIVE_RELAY_KEY / ALTENGINE_API_KEY          AltEngine org API key for automatic relay fallback
+  ALTDRIVE_RELAY_CHANNEL                          AltEngine Channel instance name (enables auto-relay)
+  ALTDRIVE_BLOB_INSTANCE                          AltEngine Blob instance name (E2EE backups)
+  ALTDRIVE_FORCE_RELAY=1                          Always route mounts via E2EE AltEngine relay
+  ALTDRIVE_CONFIG                                 Explicit path to config.json
+  ALTDRIVE_DATA_DIR                               Override data/key directory
 `)
 }

@@ -84,7 +84,8 @@ internal/host/       Sandboxed local folder exporter + fsnotify live watcher
 internal/vfs/        Sparse 256 KiB LRU block cache, sequential read-ahead, live invalidation
 internal/mount/      OS adapters: Linux /dev/fuse, cross-platform WebDAV loopback, macOS/Windows hooks
 internal/cloud/      Optional AltEngine ChannelStream & E2EE Blob (R2) client
-internal/daemon/     Stateful share/mount manager shared by CLI and Wails v3 UI
+internal/daemon/     Stateful share/mount manager, config.json persistence, boot auto-mount loop
+internal/service/    Native OS boot service installer (systemd / launchd / Windows schtasks)
 internal/ui/         Wails v3 bound DriveService + tray/window shell (!headless) & headless stub
 frontend/            Vue 3 + TypeScript + Vite SPA (builds into internal/ui/dist, gitignored)
 scripts/             Local playground bootstrap scripts

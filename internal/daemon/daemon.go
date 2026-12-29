@@ -1,6 +1,6 @@
-// Package daemon orchestrates AltDrive shares, paired mounts, local state,
-// P2P QUIC listeners, and optional AltEngine ChannelStream relays. Both the
-// CLI and the Wails v3 desktop UI bind directly to Daemon.
+// Package daemon orchestrates AltDrive shares, paired mounts, persistent boot
+// configuration (`config.json`), ALTDRIVE_* env var auto-relay, P2P QUIC
+// listeners, and optional AltEngine ChannelStream relays.
 package daemon
 
 import (
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,36 @@ import (
 	"github.com/altlimit/altdrive/internal/transport"
 	"github.com/altlimit/altdrive/internal/vfs"
 )
+
+// SavedShare defines a local folder persisted in config.json to auto-share on boot.
+type SavedShare struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	RootDir    string `json:"root_dir"`
+	ReadOnly   bool   `json:"read_only,omitempty"`
+	ListenAddr string `json:"listen_addr,omitempty"` // Fixed port recommended for boot shares, e.g. "0.0.0.0:41234"
+	TicketFile string `json:"ticket_file,omitempty"`
+	NoExpire   bool   `json:"no_expire,omitempty"`
+	AutoStart  bool   `json:"auto_start"`
+}
+
+// SavedMount defines a remote share persisted in config.json to auto-mount on boot.
+type SavedMount struct {
+	Name       string `json:"name"`
+	Ticket     string `json:"ticket,omitempty"`
+	TicketFile string `json:"ticket_file,omitempty"`
+	Target     string `json:"target"`
+	Backend    string `json:"backend,omitempty"`
+	ForceRelay bool   `json:"force_relay,omitempty"`
+	AutoMount  bool   `json:"auto_mount"`
+}
+
+// Config is the persistent AltDrive configuration file (`config.json`).
+type Config struct {
+	Cloud  cloud.Config `json:"cloud"`
+	Shares []SavedShare `json:"shares,omitempty"`
+	Mounts []SavedMount `json:"mounts,omitempty"`
+}
 
 // ShareSummary is a UI/CLI-friendly snapshot of a shared local folder.
 type ShareSummary struct {
@@ -53,15 +84,18 @@ type MountSummary struct {
 	Metrics       vfs.Metrics    `json:"metrics"`
 }
 
-// DeviceStatus describes this node's identity and AltEngine cloud status.
+// DeviceStatus describes this node's identity, config path, and AltEngine cloud status.
 type DeviceStatus struct {
 	DeviceID     string       `json:"device_id"`
 	PublicKey    string       `json:"public_key"`
 	DataDir      string       `json:"data_dir"`
+	ConfigPath   string       `json:"config_path"`
 	CloudEnabled bool         `json:"cloud_enabled"`
 	CloudConfig  cloud.Config `json:"cloud_config"`
 	ShareCount   int          `json:"share_count"`
 	MountCount   int          `json:"mount_count"`
+	SavedShares  int          `json:"saved_shares"`
+	SavedMounts  int          `json:"saved_mounts"`
 }
 
 type activeShare struct {
@@ -88,23 +122,24 @@ type activeMount struct {
 	cancel   context.CancelFunc
 }
 
-type persistedState struct {
-	Cloud cloud.Config `json:"cloud"`
-}
-
-// Daemon is the core AltDrive runtime shared by CLI and Wails v3 UI.
+// Daemon is the core AltDrive runtime shared by CLI, background boot service,
+// and Wails v3 desktop UI.
 type Daemon struct {
-	dataDir string
-	id      *identity.Identity
+	dataDir    string
+	configPath string
+	id         *identity.Identity
 
-	mu       sync.RWMutex
-	cloudCfg cloud.Config
-	shares   map[string]*activeShare
-	mounts   map[string]*activeMount
+	mu     sync.RWMutex
+	cfg    Config
+	shares map[string]*activeShare
+	mounts map[string]*activeMount
 }
 
-// DefaultDataDir returns ~/.config/altdrive (or OS equivalent).
+// DefaultDataDir returns ALTDRIVE_DATA_DIR or ~/.config/altdrive.
 func DefaultDataDir() string {
+	if env := strings.TrimSpace(os.Getenv("ALTDRIVE_DATA_DIR")); env != "" {
+		return env
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		base = os.TempDir()
@@ -112,33 +147,70 @@ func DefaultDataDir() string {
 	return filepath.Join(base, "altdrive")
 }
 
-// New initializes the AltDrive daemon, loading or creating the Ed25519 device key.
+// New initializes the AltDrive daemon using the default config path inside dataDir
+// (or ALTDRIVE_CONFIG if set).
 func New(dataDir string) (*Daemon, error) {
+	return NewWithConfig(dataDir, strings.TrimSpace(os.Getenv("ALTDRIVE_CONFIG")))
+}
+
+// NewWithConfig initializes the AltDrive daemon with an explicit config.json path.
+func NewWithConfig(dataDir, configPath string) (*Daemon, error) {
 	if dataDir == "" {
 		dataDir = DefaultDataDir()
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
+	if configPath == "" {
+		configPath = filepath.Join(dataDir, "config.json")
+	}
 	id, err := identity.LoadOrCreate(filepath.Join(dataDir, "device.key"))
 	if err != nil {
 		return nil, err
 	}
 	d := &Daemon{
-		dataDir: dataDir,
-		id:      id,
-		shares:  make(map[string]*activeShare),
-		mounts:  make(map[string]*activeMount),
+		dataDir:    dataDir,
+		configPath: configPath,
+		id:         id,
+		shares:     make(map[string]*activeShare),
+		mounts:     make(map[string]*activeMount),
 	}
-	d.loadState()
+	d.loadConfig()
 	return d, nil
 }
 
-// Status returns device identity, cloud configuration, and active counts.
+// ConfigPath returns the active config.json path.
+func (d *Daemon) ConfigPath() string { return d.configPath }
+
+// EffectiveCloudConfig returns saved cloud settings overlaid with ALTDRIVE_* / ALTENGINE_* env vars.
+func (d *Daemon) EffectiveCloudConfig() cloud.Config {
+	d.mu.RLock()
+	base := d.cfg.Cloud
+	d.mu.RUnlock()
+	return cloud.ApplyEnv(base)
+}
+
+// EffectiveConfig returns a redacted copy of config.json (API key masked) with env overrides applied.
+func (d *Daemon) EffectiveConfig() Config {
+	d.mu.RLock()
+	out := Config{
+		Cloud:  cloud.ApplyEnv(d.cfg.Cloud),
+		Shares: append([]SavedShare(nil), d.cfg.Shares...),
+		Mounts: append([]SavedMount(nil), d.cfg.Mounts...),
+	}
+	d.mu.RUnlock()
+	if out.Cloud.APIKey != "" {
+		out.Cloud.APIKey = "••••••••"
+	}
+	return out
+}
+
+// Status returns device identity, cloud configuration, and active/saved counts.
 func (d *Daemon) Status() DeviceStatus {
+	effCloud := d.EffectiveCloudConfig()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	redacted := d.cloudCfg
+	redacted := effCloud
 	if redacted.APIKey != "" {
 		redacted.APIKey = "••••••••"
 	}
@@ -146,33 +218,102 @@ func (d *Daemon) Status() DeviceStatus {
 		DeviceID:     d.id.ID,
 		PublicKey:    identity.EncodePubKey(d.id.Public),
 		DataDir:      d.dataDir,
-		CloudEnabled: d.cloudCfg.Enabled(),
+		ConfigPath:   d.configPath,
+		CloudEnabled: effCloud.Enabled(),
 		CloudConfig:  redacted,
 		ShareCount:   len(d.shares),
 		MountCount:   len(d.mounts),
+		SavedShares:  len(d.cfg.Shares),
+		SavedMounts:  len(d.cfg.Mounts),
 	}
 }
 
-// UpdateCloudConfig saves optional AltEngine Cloud / BYO-Key settings.
+// UpdateCloudConfig saves optional AltEngine Cloud / BYO-Key settings to config.json.
 func (d *Daemon) UpdateCloudConfig(cfg cloud.Config) error {
 	d.mu.Lock()
-	// Preserve existing key if UI submits masked placeholder.
 	if cfg.APIKey == "••••••••" {
-		cfg.APIKey = d.cloudCfg.APIKey
+		cfg.APIKey = d.cfg.Cloud.APIKey
 	}
-	d.cloudCfg = cfg
+	d.cfg.Cloud = cfg
 	d.mu.Unlock()
-	return d.saveState()
+	return d.saveConfig()
+}
+
+// SaveShareConfig persists a share into config.json so `altdrive daemon` starts it on boot.
+func (d *Daemon) SaveShareConfig(sh SavedShare) error {
+	if sh.RootDir == "" {
+		return errors.New("daemon: root_dir is required")
+	}
+	if abs, err := filepath.Abs(sh.RootDir); err == nil {
+		sh.RootDir = abs
+	}
+	if sh.Name == "" {
+		sh.Name = filepath.Base(sh.RootDir)
+	}
+	if sh.ID == "" {
+		sh.ID = "shr_" + randomHex(8)
+	}
+	d.mu.Lock()
+	replaced := false
+	for i, existing := range d.cfg.Shares {
+		if existing.ID == sh.ID || existing.RootDir == sh.RootDir {
+			sh.ID = existing.ID
+			d.cfg.Shares[i] = sh
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		d.cfg.Shares = append(d.cfg.Shares, sh)
+	}
+	d.mu.Unlock()
+	return d.saveConfig()
+}
+
+// SaveMountConfig persists a mount into config.json so `altdrive daemon` mounts it on boot.
+func (d *Daemon) SaveMountConfig(m SavedMount) error {
+	if m.Target == "" {
+		return errors.New("daemon: target mount path is required")
+	}
+	if m.Ticket == "" && m.TicketFile == "" {
+		return errors.New("daemon: ticket or ticket_file is required")
+	}
+	if m.Name == "" {
+		if m.Ticket != "" {
+			if t, _, err := identity.ParseAndVerifyTicket(m.Ticket); err == nil && t.ShareName != "" {
+				m.Name = t.ShareName
+			}
+		}
+		if m.Name == "" {
+			m.Name = filepath.Base(m.Target)
+		}
+	}
+	d.mu.Lock()
+	replaced := false
+	for i, existing := range d.cfg.Mounts {
+		if existing.Target == m.Target {
+			d.cfg.Mounts[i] = m
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		d.cfg.Mounts = append(d.cfg.Mounts, m)
+	}
+	d.mu.Unlock()
+	return d.saveConfig()
 }
 
 // ShareOptions configures ShareFolderWithOptions.
 type ShareOptions struct {
+	ShareID       string        // Optional stable share ID (preserved across reboots when loaded from config.json)
 	RootDir       string
 	Name          string
 	ReadOnly      bool
 	ListenAddr    string
-	RelayOverride *cloud.Config // Optional per-share AltEngine relay config (e.g. local altengine dev)
+	RelayOverride *cloud.Config // Optional per-share AltEngine relay config (overrides env + config.json)
 	AdvertiseLAN  bool          // Broadcast share beacon over LAN UDP multicast
+	NoExpire      bool          // Issue a persistent non-expiring ticket (for auto-mount on boot)
 }
 
 // MountOptions configures PairAndMountWithOptions.
@@ -184,7 +325,7 @@ type MountOptions struct {
 }
 
 // ShareFolder starts sharing a local directory over QUIC P2P (and optionally
-// mints an AltEngine ChannelStream relay if AltEngine cloud is configured).
+// mints an AltEngine ChannelStream relay if AltEngine cloud/env is configured).
 func (d *Daemon) ShareFolder(ctx context.Context, rootDir, name string, readOnly bool, listenAddr string) (*ShareSummary, error) {
 	return d.ShareFolderWithOptions(ctx, ShareOptions{
 		RootDir:      rootDir,
@@ -202,9 +343,12 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 	readOnly := opts.ReadOnly
 	listenAddr := opts.ListenAddr
 	if listenAddr == "" {
-		listenAddr = ":0"
+		listenAddr = "0.0.0.0:0"
 	}
-	shareID := "shr_" + randomHex(8)
+	shareID := opts.ShareID
+	if shareID == "" {
+		shareID = "shr_" + randomHex(8)
+	}
 	srv, err := host.NewServer(host.ShareConfig{
 		ID:       shareID,
 		Name:     name,
@@ -215,8 +359,6 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 		return nil, err
 	}
 
-	// Open-ticket pairing: any peer holding the signed ticket's share ID is verified
-	// via mutual Ed25519 TLS 1.3 (peer ACL pinning can narrow this further per share).
 	ln, err := transport.ListenQUIC(listenAddr, d.id, func(_ ed25519.PublicKey) bool {
 		return true
 	})
@@ -232,19 +374,19 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 
 	shareCtx, cancel := context.WithCancel(context.Background())
 
-	// Optional AltEngine ChannelStream fallback relay when configured.
+	// Optional AltEngine ChannelStream fallback relay (CLI override > ALTDRIVE_* env > config.json).
 	var peerRelay *identity.RelayInfo
 	relayReady := false
-	d.mu.RLock()
-	ccfg := d.cloudCfg
-	d.mu.RUnlock()
+	ccfg := d.EffectiveCloudConfig()
+	strictRelay := false
 	if opts.RelayOverride != nil {
 		ccfg = *opts.RelayOverride
+		strictRelay = true
 	}
 	if ccfg.Enabled() && ccfg.ChannelInstance != "" {
 		ae := cloud.NewClient(ccfg)
-		sess, rerr := ae.CreateRelayStream(ctx, "ad-"+shareID, 3600, 4)
-		if rerr != nil && opts.RelayOverride != nil {
+		sess, rerr := ae.CreateRelayStream(ctx, "ad-"+shareID, 14400, 16)
+		if rerr != nil && strictRelay {
 			cancel()
 			_ = ln.Close()
 			_ = srv.Close()
@@ -276,13 +418,17 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 	if name == "" {
 		name = filepath.Base(rootDir)
 	}
+	var exp int64
+	if !opts.NoExpire {
+		exp = time.Now().Add(24 * time.Hour).Unix()
+	}
 	ticket, err := d.id.SignTicket(identity.PairingTicket{
 		ShareID:   shareID,
 		ShareName: name,
 		Endpoints: endpoints,
 		Relay:     peerRelay,
 		ReadOnly:  readOnly,
-		ExpiresAt: time.Now().Add(24 * time.Hour).Unix(),
+		ExpiresAt: exp,
 	})
 	if err != nil {
 		cancel()
@@ -365,9 +511,10 @@ func (d *Daemon) ListShares() []ShareSummary {
 // and mounts the remote share at targetDir.
 func (d *Daemon) PairAndMount(ctx context.Context, ticketURI, targetDir, backend string) (*MountSummary, error) {
 	return d.PairAndMountWithOptions(ctx, MountOptions{
-		TicketURI: ticketURI,
-		TargetDir: targetDir,
-		Backend:   backend,
+		TicketURI:  ticketURI,
+		TargetDir:  targetDir,
+		Backend:    backend,
+		ForceRelay: cloud.ForceRelayFromEnv(),
 	})
 }
 
@@ -377,12 +524,13 @@ func (d *Daemon) PairAndMountWithOptions(ctx context.Context, opts MountOptions)
 	if err != nil {
 		return nil, err
 	}
+	forceRelay := opts.ForceRelay || cloud.ForceRelayFromEnv()
 	conn, err := transport.SmartDial(ctx, transport.DialOptions{
 		LocalIdentity: d.id,
 		HostPubKey:    hostPub,
 		Endpoints:     ticket.Endpoints,
 		Relay:         ticket.Relay,
-		ForceRelay:    opts.ForceRelay,
+		ForceRelay:    forceRelay,
 	})
 	if err != nil {
 		return nil, err
@@ -426,6 +574,98 @@ func (d *Daemon) PairAndMountWithOptions(ctx context.Context, opts MountOptions)
 	d.mu.Unlock()
 
 	return mountSummaryOf(am), nil
+}
+
+// RunBootServices launches all auto_start shares and supervises all auto_mount
+// mounts (retrying with backoff until Wi-Fi / host peers come online) until ctx
+// is cancelled. This is the entrypoint for `altdrive daemon` and OS boot services.
+func (d *Daemon) RunBootServices(ctx context.Context, logf func(format string, args ...any)) error {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	d.mu.RLock()
+	shares := append([]SavedShare(nil), d.cfg.Shares...)
+	mounts := append([]SavedMount(nil), d.cfg.Mounts...)
+	d.mu.RUnlock()
+
+	for _, sh := range shares {
+		if !sh.AutoStart {
+			continue
+		}
+		summary, err := d.ShareFolderWithOptions(ctx, ShareOptions{
+			ShareID:      sh.ID,
+			RootDir:      sh.RootDir,
+			Name:         sh.Name,
+			ReadOnly:     sh.ReadOnly,
+			ListenAddr:   sh.ListenAddr,
+			AdvertiseLAN: true,
+			NoExpire:     sh.NoExpire,
+		})
+		if err != nil {
+			logf("[share] failed to start %q (%s): %v", sh.Name, sh.RootDir, err)
+			continue
+		}
+		tf := sh.TicketFile
+		if tf == "" {
+			tf = filepath.Join(d.dataDir, "tickets", sanitizeFileName(summary.Name)+".ticket")
+		}
+		if err := os.MkdirAll(filepath.Dir(tf), 0o700); err == nil {
+			_ = os.WriteFile(tf, []byte(summary.Ticket+"\n"), 0o600)
+		}
+		logf("[share] %q (%s) listening on %s relay=%v ticket_file=%s",
+			summary.Name, summary.RootDir, summary.ListenAddr, summary.RelayReady, tf)
+	}
+
+	var wg sync.WaitGroup
+	for _, m := range mounts {
+		if !m.AutoMount {
+			continue
+		}
+		wg.Add(1)
+		go func(sm SavedMount) {
+			defer wg.Done()
+			backoff := 2 * time.Second
+			for ctx.Err() == nil {
+				ticketURI := sm.Ticket
+				if ticketURI == "" && sm.TicketFile != "" {
+					if raw, err := os.ReadFile(sm.TicketFile); err == nil {
+						ticketURI = strings.TrimSpace(string(raw))
+					}
+				}
+				if ticketURI == "" {
+					logf("[mount] %q waiting for ticket...", sm.Name)
+				} else {
+					summary, err := d.PairAndMountWithOptions(ctx, MountOptions{
+						TicketURI:  ticketURI,
+						TargetDir:  sm.Target,
+						Backend:    sm.Backend,
+						ForceRelay: sm.ForceRelay,
+					})
+					if err == nil {
+						logf("[mount] mounted %q at %s via %s (%s)",
+							summary.ShareName, summary.Target, summary.TransportKind, summary.Backend)
+						return
+					}
+					logf("[mount] %q retry in %s: %v", sm.Name, backoff, err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+					if backoff < 30*time.Second {
+						backoff *= 2
+						if backoff > 30*time.Second {
+							backoff = 30 * time.Second
+						}
+					}
+				}
+			}
+		}(m)
+	}
+
+	<-ctx.Done()
+	wg.Wait()
+	return nil
 }
 
 // Unmount disconnects and unmounts a mounted remote folder.
@@ -513,28 +753,46 @@ func mountSummaryOf(m *activeMount) *MountSummary {
 	}
 }
 
-func (d *Daemon) statePath() string { return filepath.Join(d.dataDir, "state.json") }
-
-func (d *Daemon) loadState() {
-	raw, err := os.ReadFile(d.statePath())
+func (d *Daemon) loadConfig() {
+	raw, err := os.ReadFile(d.configPath)
 	if err != nil {
-		return
+		// Fallback to legacy state.json if config.json does not exist yet.
+		raw, err = os.ReadFile(filepath.Join(d.dataDir, "state.json"))
+		if err != nil {
+			return
+		}
 	}
-	var st persistedState
-	if json.Unmarshal(raw, &st) == nil {
-		d.cloudCfg = st.Cloud
+	var cfg Config
+	if json.Unmarshal(raw, &cfg) == nil {
+		d.cfg = cfg
 	}
 }
 
-func (d *Daemon) saveState() error {
+func (d *Daemon) saveConfig() error {
 	d.mu.RLock()
-	st := persistedState{Cloud: d.cloudCfg}
+	cfg := d.cfg
 	d.mu.RUnlock()
-	raw, err := json.MarshalIndent(st, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(d.configPath), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(d.statePath(), raw, 0o600)
+	return os.WriteFile(d.configPath, raw, 0o600)
+}
+
+func sanitizeFileName(s string) string {
+	out := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, s)
+	if out == "" {
+		return "share"
+	}
+	return out
 }
 
 func randomHex(nBytes int) string {

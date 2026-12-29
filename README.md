@@ -31,14 +31,45 @@ make build-headless
 ./dist/altdrive-headless mount "altdrive://pair/..." ~/Drives/Photos
 ```
 
-### Optional: Connect AltEngine Relay & Backup
+### Optional: Auto-Relay via Environment Variables or Saved Config
+
+Set environment variables anywhere (shell, `.env`, systemd unit, Docker) to automatically enable E2EE AltEngine `ChannelStream` relay fallback:
 
 ```bash
-./dist/altdrive-headless cloud \
+export ALTDRIVE_RELAY_URL="https://api.altengine.net"   # default when key + channel are set
+export ALTDRIVE_RELAY_KEY="ae_..."                      # or ALTENGINE_API_KEY
+export ALTDRIVE_RELAY_CHANNEL="drive-relay"
+export ALTDRIVE_BLOB_INSTANCE="drive-backups"           # optional E2EE backup store
+# export ALTDRIVE_FORCE_RELAY=1                         # optional: always tunnel via E2EE relay
+```
+
+Or persist them once into `~/.config/altdrive/config.json`:
+
+```bash
+altdrive cloud \
   --url https://api.altengine.net \
   --api-key ae_... \
   --channel drive-relay \
   --blob drive-backups
+```
+
+### Auto-Share & Auto-Mount on Boot (Background Service)
+
+Persist shares and mounts into `config.json` with `--save`, then install the native OS boot service (`systemd` on Linux, `LaunchAgent` on macOS, logon task on Windows so drive letters like `Z:` appear in File Explorer):
+
+```bash
+# On the Host (use a fixed UDP port + --save so paired client tickets survive reboots):
+altdrive share --save --name Work --listen 0.0.0.0:41234 ~/Work
+altdrive service install
+
+# On any Client (save the mount + install boot service with automatic reconnect/retry):
+altdrive mount --save "altdrive://pair/..." ~/Drives/Work   # or Z: on Windows
+altdrive service install
+
+# Inspect effective config or run the daemon in the foreground:
+altdrive config show
+altdrive service status
+altdrive daemon --config /path/to/config.json
 ```
 
 ## Desktop UI (Wails v3 + Vue 3)
