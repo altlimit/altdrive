@@ -10,9 +10,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +59,8 @@ func run(args []string) error {
 		return runService(args[1:])
 	case "config":
 		return runConfig(args[1:])
+	case "signal":
+		return runSignal(args[1:])
 	case "discover":
 		return runDiscover(args[1:])
 	case "status":
@@ -84,6 +90,7 @@ func runShare(args []string) error {
 	relayURL := fs.String("relay-url", "", "Override AltEngine API base URL (or ALTDRIVE_RELAY_URL)")
 	relayKey := fs.String("relay-key", "", "Override AltEngine API key (or ALTDRIVE_RELAY_KEY)")
 	relayChannel := fs.String("relay-channel", "", "Override AltEngine Channel instance (or ALTDRIVE_RELAY_CHANNEL)")
+	signalURL := fs.String("signal-url", "", "Override AltEngine Signaling Function URL for NAT hole-punching (or ALTDRIVE_SIGNAL_URL)")
 	save := fs.Bool("save", false, "Persist this share in config.json so `altdrive daemon` / boot service auto-shares it")
 	noExpire := fs.Bool("no-expire", false, "Issue a non-expiring pairing ticket (recommended for auto-mount on boot)")
 	if err := fs.Parse(args); err != nil {
@@ -110,21 +117,24 @@ func runShare(args []string) error {
 		AdvertiseLAN: true,
 		NoExpire:     *noExpire || *save,
 	}
-	if *relayURL != "" || *relayKey != "" || *relayChannel != "" {
+	if *relayURL != "" || *relayKey != "" || *relayChannel != "" || *signalURL != "" {
 		eff := d.EffectiveCloudConfig()
+		if *signalURL != "" {
+			eff.SignalURL = *signalURL
+		}
 		if *relayURL != "" {
 			eff.BaseURL = *relayURL
-		} else if eff.BaseURL == "" {
+		} else if eff.BaseURL == "" && (*relayKey != "" || *relayChannel != "") {
 			eff.BaseURL = "https://api.altengine.net"
 		}
 		if *relayKey != "" {
 			eff.APIKey = *relayKey
-		} else if eff.APIKey == "" {
+		} else if eff.APIKey == "" && *relayURL != "" {
 			eff.APIKey = "dev"
 		}
 		if *relayChannel != "" {
 			eff.ChannelInstance = *relayChannel
-		} else if eff.ChannelInstance == "" {
+		} else if eff.ChannelInstance == "" && (*relayURL != "" || *relayKey != "") {
 			eff.ChannelInstance = "drive-relay"
 		}
 		opts.RelayOverride = &eff
@@ -161,10 +171,11 @@ func runShare(args []string) error {
 	}
 
 	fmt.Printf("Sharing %q (%s)\n", summary.Name, summary.RootDir)
-	fmt.Printf("  Device ID:   %s\n", d.Status().DeviceID)
-	fmt.Printf("  Listen UDP:  %s\n", summary.ListenAddr)
-	fmt.Printf("  Endpoints:   %v\n", summary.Endpoints)
-	fmt.Printf("  Relay Ready: %v\n", summary.RelayReady)
+	fmt.Printf("  Device ID:    %s\n", d.Status().DeviceID)
+	fmt.Printf("  Listen UDP:   %s\n", summary.ListenAddr)
+	fmt.Printf("  Endpoints:    %v\n", summary.Endpoints)
+	fmt.Printf("  Signal Ready: %v (NAT hole-punching)\n", summary.SignalReady)
+	fmt.Printf("  Relay Ready:  %v\n", summary.RelayReady)
 	if *ticketFile != "" {
 		fmt.Printf("  Ticket File: %s\n", *ticketFile)
 	}
@@ -362,6 +373,118 @@ func runConfig(args []string) error {
 	}
 }
 
+const defaultSignalManifestURL = "https://raw.githubusercontent.com/altlimit/altdrive/main/deploy/signal/altengine.json"
+
+func runSignal(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: altdrive signal <setup <url> | deploy [--local] | show>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("signal", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "AltDrive config/key directory")
+	cfgPath := fs.String("config", "", "Explicit config.json path")
+	localDev := fs.Bool("local", false, "Deploy to local `altengine dev` emulator (:9191)")
+	manifest := fs.String("manifest", "", "Path or URL to deploy/signal/altengine.json")
+	skipVerify := fs.Bool("skip-verify", false, "Save signal_url without probing it first")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	d, err := daemon.NewWithConfig(*dataDir, *cfgPath)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "show":
+		eff := d.EffectiveCloudConfig()
+		fmt.Printf("Config file: %s\n", d.ConfigPath())
+		if eff.SignalURL != "" {
+			fmt.Printf("Signal URL:  %s\n", eff.SignalURL)
+		} else {
+			fmt.Println("Signal URL:  (not configured)")
+			fmt.Printf("\nDeploy to AltEngine (one-click):\n  https://console.altengine.net/deploy?manifest=%s\n", defaultSignalManifestURL)
+			fmt.Println("Then save it locally:\n  altdrive signal setup https://<your-slug>-fn.altengine.app/signal")
+		}
+		return nil
+
+	case "setup":
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: altdrive signal setup <https://...-fn.altengine.app/signal>")
+		}
+		rawURL := strings.TrimSpace(fs.Arg(0))
+		if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+			return fmt.Errorf("signal URL must start with http:// or https://")
+		}
+		if !*skipVerify {
+			hc := &http.Client{Timeout: 8 * time.Second}
+			resp, err := hc.Get(rawURL)
+			if err != nil {
+				return fmt.Errorf("could not reach signaling endpoint %s: %w (pass --skip-verify to save anyway)", rawURL, err)
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("signaling endpoint %s returned HTTP %d: %s", rawURL, resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+		}
+		if err := d.SetSignalURL(rawURL); err != nil {
+			return err
+		}
+		fmt.Printf("Saved signaling URL to %s:\n  signal_url = %s\n", d.ConfigPath(), rawURL)
+		fmt.Println("All future `altdrive share` and `altdrive daemon` sessions will automatically use it for NAT hole-punching.")
+		return nil
+
+	case "deploy":
+		manifestTarget := *manifest
+		if manifestTarget == "" {
+			if _, err := os.Stat("deploy/signal/altengine.json"); err == nil {
+				manifestTarget = "deploy/signal/altengine.json"
+			} else {
+				manifestTarget = defaultSignalManifestURL
+			}
+		}
+		if _, err := exec.LookPath("altengine"); err != nil {
+			fmt.Println("`altengine` CLI not found on PATH.")
+			fmt.Printf("One-click Deploy to AltEngine in your browser:\n  https://console.altengine.net/deploy?manifest=%s\n\n", defaultSignalManifestURL)
+			fmt.Println("After deploying, save your endpoint locally so AltDrive always uses it:")
+			fmt.Println("  altdrive signal setup https://<your-slug>-fn.altengine.app/signal")
+			return nil
+		}
+		var cmdArgs []string
+		if *localDev {
+			cmdArgs = []string{"dev", "deploy", manifestTarget}
+		} else {
+			cmdArgs = []string{"deploy", manifestTarget}
+		}
+		fmt.Printf("Running: altengine %s\n", strings.Join(cmdArgs, " "))
+		cmd := exec.Command("altengine", cmdArgs...)
+		outBytes, err := cmd.CombinedOutput()
+		outText := string(outBytes)
+		fmt.Print(outText)
+		if err != nil {
+			return fmt.Errorf("altengine deploy failed: %w", err)
+		}
+		// Extract deployed functions base URL (e.g. https://<slug>-fn.altengine.app or http://127.0.0.1:9191/fn/...)
+		fnRe := regexp.MustCompile(`https?://[^\s"']+(?:-fn\.[^\s/"']+|/fn/[^\s/"']+)`)
+		if m := fnRe.FindString(outText); m != "" {
+			sigURL := strings.TrimRight(m, "/") + "/signal"
+			if err := d.SetSignalURL(sigURL); err != nil {
+				return err
+			}
+			fmt.Printf("\nAutomatically saved signal_url to %s:\n  %s\n", d.ConfigPath(), sigURL)
+			fmt.Println("Every future `altdrive share` and `altdrive daemon` will use it automatically!")
+		} else {
+			fmt.Println("\nDeploy succeeded! Save your deployed `/signal` function URL once with:")
+			fmt.Println("  altdrive signal setup <deployed-fn-url>/signal")
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown signal subcommand %q (expected setup, deploy, or show)", sub)
+	}
+}
+
 func runDiscover(args []string) error {
 	fs := flag.NewFlagSet("discover", flag.ExitOnError)
 	timeout := fs.Duration("timeout", 3*time.Second, "Discovery window duration")
@@ -443,12 +566,14 @@ Usage:
   altdrive daemon [--config FILE]                 Run background daemon (auto-shares & auto-mounts with retry)
   altdrive service <install|uninstall|status>     Install/remove OS boot service (systemd / launchd / Windows Task)
   altdrive config <show|path>                     Inspect persistent config.json and active env overrides
+  altdrive signal <deploy|setup|show>             Deploy/save AltEngine signaling function for NAT hole-punching
   altdrive discover [--timeout 3s]                Scan LAN for nearby AltDrive shares
   altdrive cloud [flags]                          Save AltEngine Channels relay & Blob backup settings
   altdrive status                                 Print local Ed25519 device identity & status
   altdrive version                                Print binary version
 
 Environment Variables (auto-relay & config):
+  ALTDRIVE_SIGNAL_URL                             Deployed AltEngine Signaling Function URL (NAT hole-punching)
   ALTDRIVE_RELAY_URL / ALTENGINE_URL              AltEngine API base URL (default https://api.altengine.net)
   ALTDRIVE_RELAY_KEY / ALTENGINE_API_KEY          AltEngine org API key for automatic relay fallback
   ALTDRIVE_RELAY_CHANNEL                          AltEngine Channel instance name (enables auto-relay)

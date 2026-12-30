@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AltDrive Signal — Ready</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0d1117; color: #e6edf3; max-width: 720px; margin: 48px auto; padding: 0 20px; line-height: 1.6; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 20px; margin-top: 20px; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 10px 12px; display: block; overflow-x: auto; color: #79c0ff; }
+    button { margin-top: 10px; background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    .muted { color: #8b949e; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>AltDrive Signaling Endpoint</h1>
+  <p class="muted">Your private AltEngine NAT hole-punching signaling function is deployed and ready. Run this command once on your machines to save it permanently into <code>~/.config/altdrive/config.json</code>:</p>
+  <div class="card">
+    <pre id="cmd">Loading endpoint from /altengine.json…</pre>
+    <button id="copyBtn" type="button">Copy setup command</button>
+  </div>
+  <script>
+    fetch("/altengine.json")
+      .then((r) => r.json())
+      .then((cfg) => {
+        const base = (cfg.fns || "").replace(/\/$/, "");
+        const url = base ? `${base}/signal` : "<your-function-origin>/signal";
+        const cmd = `altdrive signal setup ${url}`;
+        const el = document.getElementById("cmd");
+        el.textContent = cmd;
+        document.getElementById("copyBtn").onclick = () => {
+          navigator.clipboard.writeText(cmd);
+          document.getElementById("copyBtn").textContent = "Copied!";
+        };
+      })
+      .catch(() => {
+        document.getElementById("cmd").textContent = "altdrive signal setup https://<your-fn-host>/signal";
+      });
+  </script>
+</body>
+</html>

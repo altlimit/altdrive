@@ -1,0 +1,52 @@
+{
+  "altengine": 2,
+  "name": "altdrive-signal",
+  "title": "AltDrive NAT Signaling",
+  "version": "1.0.0",
+  "description": "Lightweight AltEngine Channel signaling function for AltDrive simultaneous QUIC UDP hole-punching across NATs. Zero file data passes through this function.",
+  "instances": {
+    "sig": {
+      "service": "channel"
+    },
+    "fns": {
+      "service": "functions",
+      "env": {
+        "SIGNAL_CHANNEL": "${sig}"
+      },
+      "config": {
+        "corsOrigins": [
+          "${site:origin}"
+        ]
+      },
+      "functions": {
+        "signal": {
+          "module": {
+            "url": "./app/fns/signal.mjs",
+            "sha256": "58ba59711099bccd3ca684842707368bf6bc07b77194c98d7e66813f6cf2a56e"
+          },
+          "grants": {
+            "channel:${sig}": "write"
+          }
+        }
+      }
+    },
+    "site": {
+      "service": "static",
+      "site": {
+        "base": "./app/site/",
+        "files": {
+          "/index.html": {
+            "hash": "b35938498794b3091ff8e4177090aca10f4a59c2eb96937d09568a6f133e7549",
+            "size": 2128
+          }
+        }
+      },
+      "runtimeConfig": {
+        "path": "/altengine.json",
+        "expose": [
+          "fns"
+        ]
+      }
+    }
+  }
+}

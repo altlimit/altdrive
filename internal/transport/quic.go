@@ -118,6 +118,41 @@ func (l *QUICListener) Port() int { return l.port }
 // PublicEndpoint returns the STUN-discovered WAN IP:port mapped to this socket (if any).
 func (l *QUICListener) PublicEndpoint() string { return l.publicEp }
 
+// PunchUDP sends a burst of tiny UDP hole-punching packets directly from this
+// listener's bound UDP socket to each remote endpoint so our NAT router creates
+// an outbound pinhole allowing the remote peer's QUIC Initial packets through.
+func (l *QUICListener) PunchUDP(ctx context.Context, endpoints []string) {
+	punchUDPOnConn(ctx, l.udpConn, endpoints)
+}
+
+func punchUDPOnConn(ctx context.Context, conn *net.UDPConn, endpoints []string) {
+	var addrs []*net.UDPAddr
+	for _, ep := range endpoints {
+		if ep == "" {
+			continue
+		}
+		a, err := net.ResolveUDPAddr("udp4", ep)
+		if err != nil || a.IP == nil || a.IP.IsLoopback() {
+			continue
+		}
+		addrs = append(addrs, a)
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	payload := []byte("ALTDRIVE-PUNCH")
+	for i := 0; i < 6; i++ {
+		for _, a := range addrs {
+			_, _ = conn.WriteToUDP(payload, a)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(75 * time.Millisecond):
+		}
+	}
+}
+
 // Accept waits for the next authenticated peer QUIC connection.
 func (l *QUICListener) Accept(ctx context.Context) (MuxConn, error) {
 	conn, err := l.ln.Accept(ctx)

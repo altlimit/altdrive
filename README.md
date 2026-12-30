@@ -31,6 +31,19 @@ make build-headless
 ./dist/altdrive-headless mount "altdrive://pair/..." ~/Drives/Photos
 ```
 
+### True NAT Hole-Punching (One-Click Deploy to AltEngine)
+
+To punch directly through two home/office NAT routers over the internet **with 0 bytes of file data going through a relay** and **no API keys on client devices**, deploy the tiny signaling function to your own AltEngine account:
+
+1. **One-Click Deploy to AltEngine:**
+   https://console.altengine.net/deploy?manifest=https://raw.githubusercontent.com/altlimit/altdrive/main/deploy/signal/altengine.json
+   *(or run `altdrive signal deploy` / `altdrive signal deploy --local` with the `altengine` CLI — it automatically writes `signal_url` into `~/.config/altdrive/config.json`!)*
+2. **Save your deployed URL once** (shown on your deployed site page):
+   ```bash
+   altdrive signal setup https://<your-slug>-fn.altengine.app/signal
+   ```
+   That persists `"signal_url"` into `~/.config/altdrive/config.json` so every future `altdrive share` and `altdrive daemon` coordinates simultaneous QUIC UDP hole-punching automatically (and still falls back to E2EE `ChannelStream` relay if symmetric NAT blocks UDP).
+
 ### Optional: Auto-Relay via Environment Variables or Saved Config
 
 Set environment variables anywhere (shell, `.env`, systemd unit, Docker) to automatically enable E2EE AltEngine `ChannelStream` relay fallback:

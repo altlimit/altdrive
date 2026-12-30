@@ -230,18 +230,28 @@ type RelayInfo struct {
 	Protocols  []string `json:"protocols,omitempty"`
 }
 
+// SignalInfo describes an optional AltEngine Channel signaling room used to
+// coordinate simultaneous QUIC UDP hole-punching through NAT routers.
+type SignalInfo struct {
+	URL        string   `json:"url,omitempty"`         // Deployed AltEngine Signaling Function URL (mints short-lived WS tokens)
+	Room       string   `json:"room"`                  // Channel room name (e.g. "sig:<hex>")
+	WSEndpoint string   `json:"ws_endpoint,omitempty"` // Direct AltEngine Channel WS endpoint (when BYO API key minted the token)
+	Protocols  []string `json:"protocols,omitempty"`   // Subprotocols carrying the room-scoped WS JWT
+}
+
 // PairingTicket is a signed, copy-pasteable share invitation (`altdrive://pair/...`).
 type PairingTicket struct {
-	Version    int        `json:"v"`
-	ShareID    string     `json:"share_id"`
-	ShareName  string     `json:"share_name"`
-	HostPubKey string     `json:"host_pub"`
-	Endpoints  []string   `json:"endpoints,omitempty"` // Direct UDP host:port candidates (LAN + STUN)
-	Relay      *RelayInfo `json:"relay,omitempty"`     // Optional AltEngine ChannelStream fallback
-	ReadOnly   bool       `json:"ro,omitempty"`
-	IssuedAt   int64      `json:"iat"`
-	ExpiresAt  int64      `json:"exp,omitempty"`
-	Sig        string     `json:"sig,omitempty"`
+	Version    int         `json:"v"`
+	ShareID    string      `json:"share_id"`
+	ShareName  string      `json:"share_name"`
+	HostPubKey string      `json:"host_pub"`
+	Endpoints  []string    `json:"endpoints,omitempty"` // Direct UDP host:port candidates (LAN + STUN)
+	Signal     *SignalInfo `json:"signal,omitempty"`    // Optional AltEngine Channel signaling for UDP hole punching
+	Relay      *RelayInfo  `json:"relay,omitempty"`     // Optional AltEngine ChannelStream fallback
+	ReadOnly   bool        `json:"ro,omitempty"`
+	IssuedAt   int64       `json:"iat"`
+	ExpiresAt  int64       `json:"exp,omitempty"`
+	Sig        string      `json:"sig,omitempty"`
 }
 
 func (t PairingTicket) signingPayload() ([]byte, error) {

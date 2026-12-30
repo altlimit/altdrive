@@ -58,17 +58,18 @@ type Config struct {
 
 // ShareSummary is a UI/CLI-friendly snapshot of a shared local folder.
 type ShareSummary struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	RootDir    string   `json:"root_dir"`
-	ReadOnly   bool     `json:"read_only"`
-	ListenAddr string   `json:"listen_addr"`
-	Endpoints  []string `json:"endpoints"`
-	Ticket     string   `json:"ticket"`
-	RelayReady bool     `json:"relay_ready"`
-	Peers      int      `json:"peers"`
-	BytesSent  uint64   `json:"bytes_sent"`
-	BytesRecv  uint64   `json:"bytes_recv"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	RootDir     string   `json:"root_dir"`
+	ReadOnly    bool     `json:"read_only"`
+	ListenAddr  string   `json:"listen_addr"`
+	Endpoints   []string `json:"endpoints"`
+	Ticket      string   `json:"ticket"`
+	SignalReady bool     `json:"signal_ready"`
+	RelayReady  bool     `json:"relay_ready"`
+	Peers       int      `json:"peers"`
+	BytesSent   uint64   `json:"bytes_sent"`
+	BytesRecv   uint64   `json:"bytes_recv"`
 }
 
 // MountSummary is a UI/CLI-friendly snapshot of a mounted remote folder.
@@ -99,16 +100,17 @@ type DeviceStatus struct {
 }
 
 type activeShare struct {
-	id         string
-	name       string
-	rootDir    string
-	readOnly   bool
-	server     *host.Server
-	listener   *transport.QUICListener
-	endpoints  []string
-	ticket     string
-	relayReady bool
-	cancel     context.CancelFunc
+	id          string
+	name        string
+	rootDir     string
+	readOnly    bool
+	server      *host.Server
+	listener    *transport.QUICListener
+	endpoints   []string
+	ticket      string
+	signalReady bool
+	relayReady  bool
+	cancel      context.CancelFunc
 }
 
 type activeMount struct {
@@ -235,6 +237,15 @@ func (d *Daemon) UpdateCloudConfig(cfg cloud.Config) error {
 		cfg.APIKey = d.cfg.Cloud.APIKey
 	}
 	d.cfg.Cloud = cfg
+	d.mu.Unlock()
+	return d.saveConfig()
+}
+
+// SetSignalURL saves the deployed AltEngine Signaling Function URL into config.json
+// so every future share and boot daemon automatically uses it for NAT hole-punching.
+func (d *Daemon) SetSignalURL(signalURL string) error {
+	d.mu.Lock()
+	d.cfg.Cloud.SignalURL = strings.TrimSpace(signalURL)
 	d.mu.Unlock()
 	return d.saveConfig()
 }
@@ -374,8 +385,10 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 
 	shareCtx, cancel := context.WithCancel(context.Background())
 
-	// Optional AltEngine ChannelStream fallback relay (CLI override > ALTDRIVE_* env > config.json).
+	// Optional AltEngine Channel signaling (NAT hole-punching) & ChannelStream relay fallback.
+	var peerSignal *identity.SignalInfo
 	var peerRelay *identity.RelayInfo
+	signalReady := false
 	relayReady := false
 	ccfg := d.EffectiveCloudConfig()
 	strictRelay := false
@@ -383,6 +396,33 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 		ccfg = *opts.RelayOverride
 		strictRelay = true
 	}
+
+	// 1. NAT Hole-Punching Signaling: prefer deployed Signaling Function URL (zero API key in ticket,
+	//    auto-refreshes tokens across reboots); fall back to BYO AltEngine Channel direct token mint.
+	if ccfg.SignalURL != "" {
+		sig := identity.SignalInfo{
+			URL:  ccfg.SignalURL,
+			Room: "ad_" + shareID,
+		}
+		peerSignal = &sig
+		signalReady = true
+		go ln.ServeSignaling(shareCtx, d.id, sig)
+	} else if ccfg.Enabled() && ccfg.ChannelInstance != "" {
+		ae := cloud.NewClient(ccfg)
+		room := "sig:ad_" + shareID
+		if tok, serr := ae.CreateChannelToken(ctx, room, 14400); serr == nil && tok.WSEndpoint != "" {
+			sig := identity.SignalInfo{
+				Room:       room,
+				WSEndpoint: tok.WSEndpoint,
+				Protocols:  tok.Protocols,
+			}
+			peerSignal = &sig
+			signalReady = true
+			go ln.ServeSignaling(shareCtx, d.id, sig)
+		}
+	}
+
+	// 2. Binary Stream Relay Fallback (when symmetric NAT or corporate firewalls block UDP completely).
 	if ccfg.Enabled() && ccfg.ChannelInstance != "" {
 		ae := cloud.NewClient(ccfg)
 		sess, rerr := ae.CreateRelayStream(ctx, "ad-"+shareID, 14400, 16)
@@ -426,6 +466,7 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 		ShareID:   shareID,
 		ShareName: name,
 		Endpoints: endpoints,
+		Signal:    peerSignal,
 		Relay:     peerRelay,
 		ReadOnly:  readOnly,
 		ExpiresAt: exp,
@@ -461,16 +502,17 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 	}()
 
 	as := &activeShare{
-		id:         shareID,
-		name:       name,
-		rootDir:    rootDir,
-		readOnly:   readOnly,
-		server:     srv,
-		listener:   ln,
-		endpoints:  endpoints,
-		ticket:     ticket,
-		relayReady: relayReady,
-		cancel:     cancel,
+		id:          shareID,
+		name:        name,
+		rootDir:     rootDir,
+		readOnly:    readOnly,
+		server:      srv,
+		listener:    ln,
+		endpoints:   endpoints,
+		ticket:      ticket,
+		signalReady: signalReady,
+		relayReady:  relayReady,
+		cancel:      cancel,
 	}
 	d.mu.Lock()
 	d.shares[shareID] = as
@@ -529,6 +571,7 @@ func (d *Daemon) PairAndMountWithOptions(ctx context.Context, opts MountOptions)
 		LocalIdentity: d.id,
 		HostPubKey:    hostPub,
 		Endpoints:     ticket.Endpoints,
+		Signal:        ticket.Signal,
 		Relay:         ticket.Relay,
 		ForceRelay:    forceRelay,
 	})
@@ -725,17 +768,18 @@ func (d *Daemon) Shutdown() {
 func shareSummaryOf(s *activeShare) *ShareSummary {
 	sent, recv, peers := s.server.Stats()
 	return &ShareSummary{
-		ID:         s.id,
-		Name:       s.name,
-		RootDir:    s.rootDir,
-		ReadOnly:   s.readOnly,
-		ListenAddr: s.listener.Addr().String(),
-		Endpoints:  s.endpoints,
-		Ticket:     s.ticket,
-		RelayReady: s.relayReady,
-		Peers:      peers,
-		BytesSent:  sent,
-		BytesRecv:  recv,
+		ID:          s.id,
+		Name:        s.name,
+		RootDir:     s.rootDir,
+		ReadOnly:    s.readOnly,
+		ListenAddr:  s.listener.Addr().String(),
+		Endpoints:   s.endpoints,
+		Ticket:      s.ticket,
+		SignalReady: s.signalReady,
+		RelayReady:  s.relayReady,
+		Peers:       peers,
+		BytesSent:   sent,
+		BytesRecv:   recv,
 	}
 }
 

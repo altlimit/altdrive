@@ -35,19 +35,21 @@ type MuxConn interface {
 	Close() error
 }
 
-// DialOptions controls the P2P-first connection waterfall with automatic relay fallback.
+// DialOptions controls the P2P-first connection waterfall with coordinated UDP
+// hole-punching and automatic AltEngine ChannelStream relay fallback.
 type DialOptions struct {
 	LocalIdentity *identity.Identity
 	HostPubKey    ed25519.PublicKey
-	Endpoints     []string            // Direct UDP host:port candidates (LAN + WAN STUN)
-	Relay         *identity.RelayInfo // Optional AltEngine ChannelStream relay fallback
-	DirectTimeout time.Duration       // How long to attempt direct QUIC before falling back to relay
-	ForceRelay    bool                // Skip direct QUIC and connect via AltEngine ChannelStream relay (for testing/firewalls)
+	Endpoints     []string             // Direct UDP host:port candidates (LAN + STUN)
+	Signal        *identity.SignalInfo // Optional AltEngine Channel signaling for NAT hole-punching
+	Relay         *identity.RelayInfo  // Optional AltEngine ChannelStream relay fallback
+	DirectTimeout time.Duration        // How long to attempt direct/punched QUIC before falling back to relay
+	ForceRelay    bool                 // Skip direct QUIC and connect via AltEngine ChannelStream relay (for testing/firewalls)
 }
 
-// SmartDial tries direct QUIC P2P endpoints in parallel first (Happy Eyeballs)
-// and falls back seamlessly to the E2EE AltEngine ChannelStream relay if UDP
-// P2P fails (e.g. symmetric NAT or corporate firewall blocking UDP).
+// SmartDial tries direct / NAT hole-punched QUIC P2P first and falls back
+// seamlessly to the E2EE AltEngine ChannelStream relay if UDP P2P fails
+// (e.g. strict symmetric NAT or corporate firewall blocking UDP).
 func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 	if opts.LocalIdentity == nil {
 		return nil, errors.New("transport: LocalIdentity is required")
@@ -55,22 +57,43 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 	directTimeout := opts.DirectTimeout
 	if directTimeout <= 0 {
 		if opts.Relay != nil && opts.Relay.WSEndpoint != "" {
-			directTimeout = 2500 * time.Millisecond
+			directTimeout = 3500 * time.Millisecond
 		} else {
-			directTimeout = 6000 * time.Millisecond
+			directTimeout = 7000 * time.Millisecond
 		}
 	}
 
-	// Step 1: Race all direct QUIC endpoints concurrently (unless ForceRelay is requested).
-	if !opts.ForceRelay && len(opts.Endpoints) > 0 {
-		dctx, cancel := context.WithTimeout(ctx, directTimeout)
-		conn, err := dialQUICRace(dctx, opts.LocalIdentity, opts.HostPubKey, opts.Endpoints)
-		cancel()
-		if err == nil {
-			return conn, nil
+	// Step 1: Direct / Hole-Punched QUIC P2P (unless ForceRelay is requested).
+	if !opts.ForceRelay {
+		var p2pErr error
+		if opts.Signal != nil && (opts.Signal.URL != "" || opts.Signal.WSEndpoint != "") {
+			pctx, cancel := context.WithTimeout(ctx, directTimeout)
+			conn, err := dialQUICWithPunch(pctx, opts.LocalIdentity, opts.HostPubKey, opts.Endpoints, *opts.Signal)
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+			p2pErr = err
 		}
-		if opts.Relay == nil {
-			return nil, fmt.Errorf("transport: direct P2P failed to %v (no relay configured; check host firewall/NAT or pass --relay-url/--relay-channel): %w", opts.Endpoints, err)
+		if len(opts.Endpoints) > 0 && p2pErr == nil {
+			dctx, cancel := context.WithTimeout(ctx, directTimeout)
+			conn, err := dialQUICRace(dctx, opts.LocalIdentity, opts.HostPubKey, opts.Endpoints)
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+			p2pErr = err
+		} else if len(opts.Endpoints) > 0 && p2pErr != nil {
+			// If signaling server was unreachable, still give direct LAN endpoints a quick shot.
+			dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			conn, err := dialQUICRace(dctx, opts.LocalIdentity, opts.HostPubKey, opts.Endpoints)
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+		}
+		if p2pErr != nil && opts.Relay == nil {
+			return nil, fmt.Errorf("transport: direct P2P failed to %v (no relay configured; run `altdrive signal setup` for NAT hole-punching or configure ALTDRIVE_RELAY_KEY/ALTDRIVE_RELAY_CHANNEL): %w", opts.Endpoints, p2pErr)
 		}
 	}
 
@@ -82,7 +105,7 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 	if opts.ForceRelay {
 		return nil, errors.New("transport: --force-relay requested, but pairing ticket contains no AltEngine relay")
 	}
-	return nil, errors.New("transport: no direct endpoints or relay available")
+	return nil, errors.New("transport: no direct endpoints, signaling, or relay available")
 }
 
 func dialQUICRace(ctx context.Context, id *identity.Identity, hostPub ed25519.PublicKey, endpoints []string) (MuxConn, error) {

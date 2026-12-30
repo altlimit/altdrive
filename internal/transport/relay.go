@@ -21,8 +21,9 @@ import (
 	"github.com/altlimit/altdrive/internal/identity"
 )
 
-// x509CertificateAlias avoids extra imports in quic.go while keeping strict typing.
+// Type aliases keep sibling files in package transport lean.
 type x509CertificateAlias = x509.Certificate
+type tlsConfigAlias = tls.Config
 
 const (
 	// MaxRelayFrameBytes stays comfortably inside AltEngine ChannelStream's 512 KiB

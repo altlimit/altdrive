@@ -23,10 +23,11 @@ import (
 
 // Config holds optional AltEngine Cloud (or self-hosted `altengine dev`) credentials.
 type Config struct {
-	BaseURL         string `json:"base_url"`         // e.g. "https://api.altengine.net" or "http://127.0.0.1:9191"
-	APIKey          string `json:"api_key"`          // Org API key (BYO-Key / Pro tier)
-	ChannelInstance string `json:"channel_instance"` // Channel instance name for signaling & binary stream relay
-	BlobInstance    string `json:"blob_instance"`    // Blob instance name for E2EE backups & offline mounts
+	BaseURL         string `json:"base_url"`             // e.g. "https://api.altengine.net" or "http://127.0.0.1:9191"
+	APIKey          string `json:"api_key"`              // Org API key (BYO-Key / Pro tier)
+	ChannelInstance string `json:"channel_instance"`     // Channel instance name for signaling & binary stream relay
+	BlobInstance    string `json:"blob_instance"`        // Blob instance name for E2EE backups & offline mounts
+	SignalURL       string `json:"signal_url,omitempty"` // Deployed AltEngine Signaling Function URL (for zero-API-key NAT hole-punching)
 }
 
 // Enabled reports whether a base URL and API key are configured.
@@ -79,6 +80,37 @@ func (s *StreamSession) PeerRelayInfo() identity.RelayInfo {
 		Token:      s.PeerToken,
 		Protocols:  s.PeerProtocols,
 	}
+}
+
+// ChannelTokenResponse is returned by POST /v1/channel/:instance/tokens.
+type ChannelTokenResponse struct {
+	Token      string   `json:"token"`
+	ExpiresAt  int64    `json:"expires_at"`
+	Channels   []string `json:"channels"`
+	WSEndpoint string   `json:"ws_endpoint"`
+	Protocols  []string `json:"protocols"`
+	WSURL      string   `json:"ws_url,omitempty"`
+}
+
+// CreateChannelToken mints a short-lived ws-publishable token for a signaling room
+// on the configured AltEngine Channel instance (used by BYO-AltEngine-Channel users).
+func (c *Client) CreateChannelToken(ctx context.Context, room string, ttlSeconds int) (*ChannelTokenResponse, error) {
+	if c.cfg.ChannelInstance == "" {
+		return nil, errors.New("cloud: channel_instance is not configured")
+	}
+	if ttlSeconds <= 0 {
+		ttlSeconds = 3600
+	}
+	var out ChannelTokenResponse
+	endpoint := fmt.Sprintf("%s/v1/channel/%s/tokens", strings.TrimRight(c.cfg.BaseURL, "/"), url.PathEscape(c.cfg.ChannelInstance))
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, map[string]any{
+		"channels":    []string{room},
+		"publish":     "ws",
+		"ttl_seconds": ttlSeconds,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // CreateRelayStream mints a paired host/peer AltEngine ChannelStream binary relay session.
