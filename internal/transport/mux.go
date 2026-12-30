@@ -65,6 +65,22 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 
 	// Step 1: Direct / Hole-Punched QUIC P2P (unless ForceRelay is requested).
 	if !opts.ForceRelay {
+		// Step 1a: Fast LAN/loopback shortcut — if the peer is on the same machine
+		// or LAN, connect in <10ms without touching the public signaling server.
+		if lanEps := filterPrivateEndpoints(opts.Endpoints); len(lanEps) > 0 && opts.Signal != nil {
+			lanTimeout := 400 * time.Millisecond
+			if directTimeout < lanTimeout {
+				lanTimeout = directTimeout
+			}
+			lctx, lcancel := context.WithTimeout(ctx, lanTimeout)
+			conn, err := dialQUICRace(lctx, opts.LocalIdentity, opts.HostPubKey, lanEps)
+			lcancel()
+			if err == nil {
+				return conn, nil
+			}
+		}
+
+		// Step 1b: Coordinated QUIC UDP hole-punching over AltEngine Channel signaling.
 		var p2pErr error
 		if opts.Signal != nil && (opts.Signal.URL != "" || opts.Signal.WSEndpoint != "") {
 			pctx, cancel := context.WithTimeout(ctx, directTimeout)
@@ -75,6 +91,8 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 			}
 			p2pErr = err
 		}
+
+		// Step 1c: Direct QUIC race (when no signaling was configured, or as fallback if signaling failed).
 		if len(opts.Endpoints) > 0 && p2pErr == nil {
 			dctx, cancel := context.WithTimeout(ctx, directTimeout)
 			conn, err := dialQUICRace(dctx, opts.LocalIdentity, opts.HostPubKey, opts.Endpoints)
@@ -84,7 +102,6 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 			}
 			p2pErr = err
 		} else if len(opts.Endpoints) > 0 && p2pErr != nil {
-			// If signaling server was unreachable, still give direct LAN endpoints a quick shot.
 			dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			conn, err := dialQUICRace(dctx, opts.LocalIdentity, opts.HostPubKey, opts.Endpoints)
 			cancel()
@@ -93,7 +110,7 @@ func SmartDial(ctx context.Context, opts DialOptions) (MuxConn, error) {
 			}
 		}
 		if p2pErr != nil && opts.Relay == nil {
-			return nil, fmt.Errorf("transport: direct P2P failed to %v (no relay configured; run `altdrive signal setup` for NAT hole-punching or configure ALTDRIVE_RELAY_KEY/ALTDRIVE_RELAY_CHANNEL): %w", opts.Endpoints, p2pErr)
+			return nil, fmt.Errorf("transport: direct P2P failed to %v (no relay configured; configure ALTDRIVE_RELAY_KEY/ALTDRIVE_RELAY_CHANNEL for symmetric-NAT fallback): %w", opts.Endpoints, p2pErr)
 		}
 	}
 
@@ -158,6 +175,17 @@ func dialQUICRace(ctx context.Context, id *identity.Identity, hostPub ed25519.Pu
 		lastErr = errors.New("all QUIC endpoints failed")
 	}
 	return nil, lastErr
+}
+
+// filterPrivateEndpoints returns only loopback/RFC1918 LAN endpoints.
+func filterPrivateEndpoints(endpoints []string) []string {
+	var out []string
+	for _, ep := range endpoints {
+		if isPrivateEndpoint(ep) {
+			out = append(out, ep)
+		}
+	}
+	return out
 }
 
 // isPrivateEndpoint returns true if the host:port points to loopback or RFC1918/ULA LAN.

@@ -31,18 +31,18 @@ make build-headless
 ./dist/altdrive-headless mount "altdrive://pair/..." ~/Drives/Photos
 ```
 
-### True NAT Hole-Punching (One-Click Deploy to AltEngine)
+### True NAT Hole-Punching (Built-In Default + Optional Self-Host on AltEngine)
 
-To punch directly through two home/office NAT routers over the internet **with 0 bytes of file data going through a relay** and **no API keys on client devices**, deploy the tiny signaling function to your own AltEngine account:
+**Zero-config default:** Out of the box, `altdrive share` automatically uses the public AltDrive signaling endpoint (`https://altdrive-signal-fns-fn.altengine.app/signal`) to coordinate simultaneous QUIC UDP hole-punching across NAT routers—with **0 bytes of file data** passing through AltEngine. Local LAN connections still bypass signaling and connect directly in `< 10 ms`.
 
-1. **One-Click Deploy to AltEngine:**
-   https://console.altengine.net/deploy?manifest=https://raw.githubusercontent.com/altlimit/altdrive/main/deploy/signal/altengine.json
-   *(or run `altdrive signal deploy` / `altdrive signal deploy --local` with the `altengine` CLI — it automatically writes `signal_url` into `~/.config/altdrive/config.json`!)*
-2. **Save your deployed URL once** (shown on your deployed site page):
-   ```bash
-   altdrive signal setup https://<your-slug>-fn.altengine.app/signal
-   ```
-   That persists `"signal_url"` into `~/.config/altdrive/config.json` so every future `altdrive share` and `altdrive daemon` coordinates simultaneous QUIC UDP hole-punching automatically (and still falls back to E2EE `ChannelStream` relay if symmetric NAT blocks UDP).
+- Disable public signaling (LAN/direct only): pass `--no-signal`, run `altdrive signal off`, or set `ALTDRIVE_SIGNAL_URL=off`.
+- **Self-host your own signaling endpoint (One-Click Deploy to AltEngine):**
+  https://console.altengine.net/deploy?manifest=https://raw.githubusercontent.com/altlimit/altdrive/main/deploy/signal/altengine.json
+  *(or run `altdrive signal deploy` / `altdrive signal deploy --local` with the `altengine` CLI — it automatically writes `signal_url` into `~/.config/altdrive/config.json`!)*
+  Then point `altdrive` at your private endpoint once:
+  ```bash
+  altdrive signal setup https://<your-slug>-fn.altengine.app/signal
+  ```
 
 ### Optional: Auto-Relay via Environment Variables or Saved Config
 

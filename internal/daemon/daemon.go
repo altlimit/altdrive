@@ -324,6 +324,7 @@ type ShareOptions struct {
 	ListenAddr    string
 	RelayOverride *cloud.Config // Optional per-share AltEngine relay config (overrides env + config.json)
 	AdvertiseLAN  bool          // Broadcast share beacon over LAN UDP multicast
+	DisableSignal bool          // Opt out of NAT hole-punching signaling (strictly LAN/direct only)
 	NoExpire      bool          // Issue a persistent non-expiring ticket (for auto-mount on boot)
 }
 
@@ -397,28 +398,34 @@ func (d *Daemon) ShareFolderWithOptions(ctx context.Context, opts ShareOptions) 
 		strictRelay = true
 	}
 
-	// 1. NAT Hole-Punching Signaling: prefer deployed Signaling Function URL (zero API key in ticket,
-	//    auto-refreshes tokens across reboots); fall back to BYO AltEngine Channel direct token mint.
-	if ccfg.SignalURL != "" {
-		sig := identity.SignalInfo{
-			URL:  ccfg.SignalURL,
-			Room: "ad_" + shareID,
-		}
-		peerSignal = &sig
-		signalReady = true
-		go ln.ServeSignaling(shareCtx, d.id, sig)
-	} else if ccfg.Enabled() && ccfg.ChannelInstance != "" {
-		ae := cloud.NewClient(ccfg)
-		room := "sig:ad_" + shareID
-		if tok, serr := ae.CreateChannelToken(ctx, room, 14400); serr == nil && tok.WSEndpoint != "" {
+	// 1. NAT Hole-Punching Signaling:
+	//    - Disabled if --no-signal / ALTDRIVE_SIGNAL_URL=off / loopback-only bind without explicit signal URL.
+	//    - Uses custom SignalURL (or default public AltDrive signaling endpoint) when set/defaulted.
+	//    - Uses user's own BYO AltEngine Channel directly when API key + ChannelInstance are configured.
+	loopbackOnly := strings.HasPrefix(listenAddr, "127.") || strings.HasPrefix(listenAddr, "localhost:")
+	if !opts.DisableSignal && !cloud.IsSignalDisabled(ccfg.SignalURL) {
+		sigURL := cloud.EffectiveSignalURL(ccfg)
+		if sigURL != "" && (!loopbackOnly || ccfg.SignalURL != "") {
 			sig := identity.SignalInfo{
-				Room:       room,
-				WSEndpoint: tok.WSEndpoint,
-				Protocols:  tok.Protocols,
+				URL:  sigURL,
+				Room: "ad_" + shareID,
 			}
 			peerSignal = &sig
 			signalReady = true
 			go ln.ServeSignaling(shareCtx, d.id, sig)
+		} else if ccfg.Enabled() && ccfg.ChannelInstance != "" {
+			ae := cloud.NewClient(ccfg)
+			room := "sig:ad_" + shareID
+			if tok, serr := ae.CreateChannelToken(ctx, room, 14400); serr == nil && tok.WSEndpoint != "" {
+				sig := identity.SignalInfo{
+					Room:       room,
+					WSEndpoint: tok.WSEndpoint,
+					Protocols:  tok.Protocols,
+				}
+				peerSignal = &sig
+				signalReady = true
+				go ln.ServeSignaling(shareCtx, d.id, sig)
+			}
 		}
 	}
 

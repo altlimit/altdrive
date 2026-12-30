@@ -29,3 +29,22 @@ func TestApplyEnvAutoRelay(t *testing.T) {
 		t.Fatalf("expected env URL override, got %q", cfg2.BaseURL)
 	}
 }
+
+func TestEffectiveSignalURLDefaultsAndOverrides(t *testing.T) {
+	// Zero config uses the built-in public AltDrive signaling endpoint.
+	if got := EffectiveSignalURL(Config{}); got != DefaultSignalURL {
+		t.Fatalf("expected DefaultSignalURL %q, got %q", DefaultSignalURL, got)
+	}
+	// Explicit "off" disables signaling.
+	if got := EffectiveSignalURL(Config{SignalURL: "off"}); got != "" {
+		t.Fatalf("expected empty signal URL when disabled, got %q", got)
+	}
+	// Custom URL overrides default.
+	if got := EffectiveSignalURL(Config{SignalURL: "https://custom.example/signal"}); got != "https://custom.example/signal" {
+		t.Fatalf("expected custom URL, got %q", got)
+	}
+	// BYO AltEngine Channel + API key uses user's own channel directly unless SignalURL is also set.
+	if got := EffectiveSignalURL(Config{BaseURL: "https://api.altengine.net", APIKey: "ae_1", ChannelInstance: "my-ch"}); got != "" {
+		t.Fatalf("expected BYO channel to suppress default public signal URL, got %q", got)
+	}
+}

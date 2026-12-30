@@ -91,6 +91,7 @@ func runShare(args []string) error {
 	relayKey := fs.String("relay-key", "", "Override AltEngine API key (or ALTDRIVE_RELAY_KEY)")
 	relayChannel := fs.String("relay-channel", "", "Override AltEngine Channel instance (or ALTDRIVE_RELAY_CHANNEL)")
 	signalURL := fs.String("signal-url", "", "Override AltEngine Signaling Function URL for NAT hole-punching (or ALTDRIVE_SIGNAL_URL)")
+	noSignal := fs.Bool("no-signal", false, "Disable NAT hole-punching signaling (strictly LAN / direct UDP only)")
 	save := fs.Bool("save", false, "Persist this share in config.json so `altdrive daemon` / boot service auto-shares it")
 	noExpire := fs.Bool("no-expire", false, "Issue a non-expiring pairing ticket (recommended for auto-mount on boot)")
 	if err := fs.Parse(args); err != nil {
@@ -110,12 +111,13 @@ func runShare(args []string) error {
 	defer stop()
 
 	opts := daemon.ShareOptions{
-		RootDir:      fs.Arg(0),
-		Name:         *name,
-		ReadOnly:     *readOnly,
-		ListenAddr:   *listen,
-		AdvertiseLAN: true,
-		NoExpire:     *noExpire || *save,
+		RootDir:       fs.Arg(0),
+		Name:          *name,
+		ReadOnly:      *readOnly,
+		ListenAddr:    *listen,
+		AdvertiseLAN:  true,
+		DisableSignal: *noSignal,
+		NoExpire:      *noExpire || *save,
 	}
 	if *relayURL != "" || *relayKey != "" || *relayChannel != "" || *signalURL != "" {
 		eff := d.EffectiveCloudConfig()
@@ -398,14 +400,32 @@ func runSignal(args []string) error {
 	switch sub {
 	case "show":
 		eff := d.EffectiveCloudConfig()
+		resolved := cloud.EffectiveSignalURL(eff)
 		fmt.Printf("Config file: %s\n", d.ConfigPath())
-		if eff.SignalURL != "" {
-			fmt.Printf("Signal URL:  %s\n", eff.SignalURL)
-		} else {
-			fmt.Println("Signal URL:  (not configured)")
-			fmt.Printf("\nDeploy to AltEngine (one-click):\n  https://console.altengine.net/deploy?manifest=%s\n", defaultSignalManifestURL)
-			fmt.Println("Then save it locally:\n  altdrive signal setup https://<your-slug>-fn.altengine.app/signal")
+		switch {
+		case cloud.IsSignalDisabled(eff.SignalURL):
+			fmt.Println("Signal URL:  (disabled)")
+		case eff.SignalURL != "":
+			fmt.Printf("Signal URL:  %s (custom)\n", eff.SignalURL)
+		case resolved != "":
+			fmt.Printf("Signal URL:  %s (built-in default)\n", resolved)
+		default:
+			fmt.Printf("Signal URL:  using BYO AltEngine Channel %q (%s)\n", eff.ChannelInstance, eff.BaseURL)
 		}
+		return nil
+
+	case "reset":
+		if err := d.SetSignalURL(""); err != nil {
+			return err
+		}
+		fmt.Printf("Reset signal_url in %s to built-in default (%s).\n", d.ConfigPath(), cloud.DefaultSignalURL)
+		return nil
+
+	case "off":
+		if err := d.SetSignalURL("off"); err != nil {
+			return err
+		}
+		fmt.Printf("Disabled NAT signaling in %s (LAN/direct mode only).\n", d.ConfigPath())
 		return nil
 
 	case "setup":

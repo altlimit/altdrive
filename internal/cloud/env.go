@@ -5,11 +5,49 @@ import (
 	"strings"
 )
 
+// DefaultSignalURL is the built-in public AltDrive signaling endpoint hosted on
+// AltEngine Functions (`deploy/signal/`). It mints short-lived, room-scoped
+// WebSocket tokens (~500 bytes of signaling JSON per connection; zero file data
+// passes through it) so NAT hole-punching works out of the box with zero setup.
+//
+// Users can override it with `altdrive signal setup <url>` or ALTDRIVE_SIGNAL_URL,
+// or disable it completely with `ALTDRIVE_SIGNAL_URL=off` / `--no-signal`.
+const DefaultSignalURL = "https://altdrive-signal-fns-fn.altengine.app/signal"
+
+// IsSignalDisabled reports whether v explicitly disables NAT signaling.
+func IsSignalDisabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "none", "false", "disabled", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveSignalURL resolves the signaling function URL to use:
+//  1. Explicit `off`/`none` disables signaling completely.
+//  2. Explicit custom SignalURL (CLI / env / config.json) wins.
+//  3. If a BYO AltEngine API key + ChannelInstance is configured, returns "" so
+//     the daemon mints signaling tokens directly on the user's own Channel instance.
+//  4. Otherwise returns DefaultSignalURL for zero-config NAT hole-punching.
+func EffectiveSignalURL(cfg Config) string {
+	if IsSignalDisabled(cfg.SignalURL) {
+		return ""
+	}
+	if s := strings.TrimSpace(cfg.SignalURL); s != "" {
+		return s
+	}
+	if cfg.Enabled() && strings.TrimSpace(cfg.ChannelInstance) != "" {
+		return ""
+	}
+	return DefaultSignalURL
+}
+
 // ApplyEnv overlays standard ALTDRIVE_* (and ALTENGINE_*) environment variables
 // onto base whenever the corresponding env var is non-empty.
 //
 // Supported environment variables:
-//   - ALTDRIVE_SIGNAL_URL                       (deployed AltEngine Signaling Function URL)
+//   - ALTDRIVE_SIGNAL_URL                       (custom URL, or "off" to disable default)
 //   - ALTDRIVE_RELAY_URL / ALTENGINE_URL        (defaults to https://api.altengine.net when key+channel set)
 //   - ALTDRIVE_RELAY_KEY / ALTENGINE_API_KEY
 //   - ALTDRIVE_RELAY_CHANNEL
